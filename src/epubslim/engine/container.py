@@ -1,0 +1,465 @@
+"""Safe EPUB ZIP container I/O, security guards, DRM detection, and atomic repackaging.
+
+All disk I/O for EPUB containers is confined to this module.
+- Zip-slip path checks and streamed decompression-bomb limits are enforced before/during extract.
+- ZipFile.extractall() is never called.
+- All XML parsers explicitly disable external entities and DTD loading.
+- Output files are committed atomically via unique temp files and os.replace().
+"""
+
+from __future__ import annotations
+
+import os
+import posixpath
+import urllib.parse
+import uuid
+import zipfile
+import zlib
+from pathlib import Path
+
+from lxml import etree
+
+from epubslim.core.contracts import ErrorCode
+
+DEFAULT_MAX_UNCOMPRESSED_BYTES: int = 500 * 1024 * 1024  # 500 MiB
+DEFAULT_MAX_ENTRIES: int = 10_000
+_EXTRACT_CHUNK_SIZE: int = 64 * 1024
+_DETERMINISTIC_ZIP_DATE: tuple[int, int, int, int, int, int] = (2020, 1, 1, 0, 0, 0)
+
+RASTER_MEDIA_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif"})
+DEFLATED_TEXT_EXTS: frozenset[str] = frozenset(
+    {".xhtml", ".html", ".xml", ".opf", ".ncx", ".css", ".svg"}
+)
+FONT_EXTS: frozenset[str] = frozenset({".ttf", ".otf", ".woff", ".woff2", ".eot"})
+OS_JUNK_BASENAMES: frozenset[str] = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
+OS_JUNK_DIRS: frozenset[str] = frozenset({"__macosx", ".git", ".svn"})
+
+CONTAINER_NS = {"c": "urn:oasis:names:tc:opendocument:xmlns:container"}
+
+
+class ContainerError(Exception):
+    """Typed container-layer failure mapped directly to a canonical ErrorCode."""
+
+    def __init__(self, error_code: ErrorCode, message: str) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
+
+
+def _strict_xml_parser() -> etree.XMLParser:
+    return etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        load_dtd=False,
+        recover=False,
+    )
+
+
+def _local_name(tag: object) -> str:
+    if not isinstance(tag, str):
+        return ""
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1]
+    return tag
+
+
+def is_kepub_filename(filename: str) -> bool:
+    """Return True if filename denotes a Kobo EPUB (.kepub.epub)."""
+    return filename.strip().lower().endswith(".kepub.epub")
+
+
+def is_supported_epub_filename(filename: str) -> bool:
+    """Return True if filename is an accepted EPUB or Kobo EPUB extension."""
+    lower = filename.strip().lower()
+    return lower.endswith(".epub")
+
+
+def is_os_junk_path(arcname: str) -> bool:
+    """Return True for macOS/Windows/VCS junk entries that must never enter output EPUBs."""
+    normalized = arcname.replace("\\", "/")
+    parts = [part.lower() for part in normalized.split("/") if part]
+    if any(part in OS_JUNK_DIRS for part in parts):
+        return True
+    return bool(parts and parts[-1] in OS_JUNK_BASENAMES)
+
+
+def validate_archive_member_path(arcname: str, dest_dir: Path) -> Path:
+    """Validate a ZIP member path against zip-slip and return its safe target Path."""
+    if not arcname or "\x00" in arcname or "\\" in arcname:
+        raise ContainerError(
+            ErrorCode.UNSAFE_ARCHIVE_PATH,
+            f"Unsafe archive member path: {arcname!r}",
+        )
+    if arcname.startswith("/"):
+        raise ContainerError(
+            ErrorCode.UNSAFE_ARCHIVE_PATH,
+            f"Absolute archive member path is forbidden: {arcname!r}",
+        )
+
+    trimmed = arcname.rstrip("/")
+    if not trimmed:
+        raise ContainerError(
+            ErrorCode.UNSAFE_ARCHIVE_PATH,
+            f"Empty archive member path: {arcname!r}",
+        )
+
+    parts = trimmed.split("/")
+    if ":" in parts[0]:
+        raise ContainerError(
+            ErrorCode.UNSAFE_ARCHIVE_PATH,
+            f"Drive-prefixed archive member path is forbidden: {arcname!r}",
+        )
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ContainerError(
+            ErrorCode.UNSAFE_ARCHIVE_PATH,
+            f"Path traversal or malformed segment in archive member: {arcname!r}",
+        )
+
+    dest_resolved = dest_dir.resolve()
+    target_resolved = (dest_resolved / Path(*parts)).resolve()
+    try:
+        common = os.path.commonpath([str(dest_resolved), str(target_resolved)])
+    except ValueError as exc:
+        raise ContainerError(
+            ErrorCode.UNSAFE_ARCHIVE_PATH,
+            f"Archive member escapes destination directory: {arcname!r}",
+        ) from exc
+
+    if common != str(dest_resolved) or target_resolved == dest_resolved:
+        raise ContainerError(
+            ErrorCode.UNSAFE_ARCHIVE_PATH,
+            f"Archive member escapes destination directory: {arcname!r}",
+        )
+
+    return target_resolved
+
+
+def check_drm(zf: zipfile.ZipFile) -> bool:
+    """Detect EPUB DRM while permitting standard font obfuscation in encryption.xml."""
+    lower_to_actual = {name.lower(): name for name in zf.namelist()}
+    if "meta-inf/rights.xml" in lower_to_actual:
+        return True
+
+    enc_name = lower_to_actual.get("meta-inf/encryption.xml")
+    if enc_name is None:
+        return False
+
+    try:
+        enc_bytes = zf.read(enc_name)
+        root = etree.fromstring(enc_bytes, parser=_strict_xml_parser())
+    except (etree.XMLSyntaxError, zipfile.BadZipFile, zlib.error, KeyError) as exc:
+        raise ContainerError(
+            ErrorCode.CORRUPT_ARCHIVE,
+            f"Failed to parse META-INF/encryption.xml: {exc}",
+        ) from exc
+
+    encrypted_nodes = [el for el in root.iter() if _local_name(el.tag) == "EncryptedData"]
+    if not encrypted_nodes:
+        return False
+
+    for enc_node in encrypted_nodes:
+        cipher_refs = [el for el in enc_node.iter() if _local_name(el.tag) == "CipherReference"]
+        if not cipher_refs:
+            return True
+        for ref in cipher_refs:
+            uri = (ref.get("URI") or "").strip()
+            if not uri:
+                return True
+            unquoted = urllib.parse.unquote(uri)
+            _, ext = posixpath.splitext(unquoted.lower())
+            if ext not in FONT_EXTS:
+                return True
+
+    return False
+
+
+def validate_archive_safety(
+    zf: zipfile.ZipFile,
+    dest_dir: Path,
+    *,
+    max_uncompressed_bytes: int = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+) -> None:
+    """Verify ZIP entry count, member path safety, and declared uncompressed size bounds."""
+    infos = zf.infolist()
+    if not infos:
+        raise ContainerError(ErrorCode.CORRUPT_ARCHIVE, "EPUB archive is empty")
+    if len(infos) > max_entries:
+        raise ContainerError(
+            ErrorCode.CORRUPT_ARCHIVE,
+            f"Archive exceeds maximum entry count ({len(infos)} > {max_entries})",
+        )
+
+    declared_total = 0
+    for info in infos:
+        validate_archive_member_path(info.filename, dest_dir)
+        if info.file_size < 0:
+            raise ContainerError(
+                ErrorCode.CORRUPT_ARCHIVE,
+                f"Archive entry {info.filename!r} reports invalid negative size",
+            )
+        declared_total += info.file_size
+        if declared_total > max_uncompressed_bytes:
+            raise ContainerError(
+                ErrorCode.CORRUPT_ARCHIVE,
+                f"Archive uncompressed size exceeds limit ({max_uncompressed_bytes} bytes)",
+            )
+
+
+def safe_extract_epub(
+    epub_path: Path,
+    dest_dir: Path,
+    *,
+    max_uncompressed_bytes: int = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+) -> list[str]:
+    """Extract an EPUB member-by-member with zip-slip and streamed bomb guards."""
+    extracted: list[str] = []
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        zf = zipfile.ZipFile(epub_path, "r")
+    except (zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
+        raise ContainerError(ErrorCode.CORRUPT_ARCHIVE, f"Invalid ZIP archive: {exc}") from exc
+    except OSError as exc:
+        raise ContainerError(ErrorCode.IO_ERROR, f"Unable to open EPUB archive: {exc}") from exc
+
+    with zf:
+        validate_archive_safety(
+            zf,
+            dest_dir,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+            max_entries=max_entries,
+        )
+
+        actual_total = 0
+        for info in zf.infolist():
+            if info.is_dir() or info.filename.endswith("/"):
+                continue
+            if is_os_junk_path(info.filename):
+                continue
+
+            target = validate_archive_member_path(info.filename, dest_dir)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with zf.open(info, "r") as src, target.open("wb") as dst:
+                    while True:
+                        chunk = src.read(_EXTRACT_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        actual_total += len(chunk)
+                        if actual_total > max_uncompressed_bytes:
+                            raise ContainerError(
+                                ErrorCode.CORRUPT_ARCHIVE,
+                                "Archive exceeded uncompressed size limit during extraction "
+                                f"({max_uncompressed_bytes} bytes)",
+                            )
+                        dst.write(chunk)
+            except ContainerError:
+                raise
+            except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+                raise ContainerError(
+                    ErrorCode.CORRUPT_ARCHIVE,
+                    f"Corrupt ZIP entry {info.filename!r}: {exc}",
+                ) from exc
+            except OSError as exc:
+                raise ContainerError(
+                    ErrorCode.IO_ERROR,
+                    f"Failed extracting {info.filename!r}: {exc}",
+                ) from exc
+
+            extracted.append(info.filename)
+
+    extracted.sort()
+    return extracted
+
+
+def _parse_opf_path_from_container(container_bytes: bytes) -> str:
+    try:
+        root = etree.fromstring(container_bytes, parser=_strict_xml_parser())
+    except etree.XMLSyntaxError as exc:
+        raise ContainerError(
+            ErrorCode.MISSING_OPF,
+            f"Malformed META-INF/container.xml: {exc}",
+        ) from exc
+
+    rootfiles = root.xpath("//c:rootfile/@full-path", namespaces=CONTAINER_NS)
+    if not rootfiles:
+        for el in root.iter():
+            if _local_name(el.tag) == "rootfile" and el.get("full-path"):
+                rootfiles = [el.get("full-path")]
+                break
+    if not rootfiles:
+        raise ContainerError(
+            ErrorCode.MISSING_OPF,
+            "META-INF/container.xml does not declare a rootfile full-path",
+        )
+
+    raw_path = urllib.parse.unquote(str(rootfiles[0])).strip()
+    if not raw_path or "\x00" in raw_path or "\\" in raw_path or raw_path.startswith("/"):
+        raise ContainerError(
+            ErrorCode.UNSAFE_ARCHIVE_PATH,
+            f"Unsafe OPF full-path declared in container.xml: {raw_path!r}",
+        )
+    parts = raw_path.split("/")
+    if ":" in parts[0] or any(part in {"", ".", ".."} for part in parts):
+        raise ContainerError(
+            ErrorCode.UNSAFE_ARCHIVE_PATH,
+            f"Unsafe OPF full-path declared in container.xml: {raw_path!r}",
+        )
+    return raw_path
+
+
+def locate_opf_path_in_zip(zf: zipfile.ZipFile) -> str:
+    """Locate and validate the OPF package path inside an open EPUB ZipFile."""
+    lower_to_actual = {name.lower(): name for name in zf.namelist()}
+    container_name = lower_to_actual.get("meta-inf/container.xml")
+    if container_name is None:
+        raise ContainerError(ErrorCode.MISSING_OPF, "Missing META-INF/container.xml")
+
+    try:
+        container_bytes = zf.read(container_name)
+    except (zipfile.BadZipFile, zlib.error, KeyError) as exc:
+        raise ContainerError(
+            ErrorCode.CORRUPT_ARCHIVE,
+            f"Unable to read META-INF/container.xml: {exc}",
+        ) from exc
+
+    opf_path = _parse_opf_path_from_container(container_bytes)
+    if opf_path in zf.namelist():
+        return opf_path
+    actual = lower_to_actual.get(opf_path.lower())
+    if actual is not None:
+        return actual
+    raise ContainerError(
+        ErrorCode.MISSING_OPF,
+        f"OPF file {opf_path!r} referenced by container.xml is missing from archive",
+    )
+
+
+def locate_opf_path(root_dir: Path) -> str:
+    """Locate and validate the OPF package path inside an extracted EPUB directory."""
+    container_path = root_dir / "META-INF" / "container.xml"
+    if not container_path.is_file():
+        raise ContainerError(ErrorCode.MISSING_OPF, "Missing META-INF/container.xml")
+
+    try:
+        container_bytes = container_path.read_bytes()
+    except OSError as exc:
+        raise ContainerError(
+            ErrorCode.IO_ERROR,
+            f"Unable to read META-INF/container.xml: {exc}",
+        ) from exc
+
+    opf_rel = _parse_opf_path_from_container(container_bytes)
+    opf_target = validate_archive_member_path(opf_rel, root_dir)
+    if not opf_target.is_file():
+        raise ContainerError(
+            ErrorCode.MISSING_OPF,
+            f"OPF file {opf_rel!r} referenced by container.xml does not exist",
+        )
+    return opf_rel
+
+
+def _make_zip_info(arcname: str, compress_type: int) -> zipfile.ZipInfo:
+    info = zipfile.ZipInfo(filename=arcname, date_time=_DETERMINISTIC_ZIP_DATE)
+    info.compress_type = compress_type
+    info.extra = b""
+    info.create_system = 3  # Unix / POSIX permissions
+    info.external_attr = 0o644 << 16
+    return info
+
+
+def repackage_epub_atomic(
+    source_dir: Path,
+    output_path: Path,
+    *,
+    store_compressed_media_uncompressed: bool = True,
+) -> int:
+    """Repackage an extracted EPUB into an MCU-friendly archive and commit via os.replace().
+
+    Returns the count of raster media entries written with ZIP_STORED.
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.parent / f".epubslim-{uuid.uuid4().hex}.tmp"
+    committed = False
+    stored_media_count = 0
+
+    all_files: dict[str, Path] = {}
+    for file_path in source_dir.rglob("*"):
+        if not file_path.is_file():
+            continue
+        rel_posix = file_path.relative_to(source_dir).as_posix()
+        if is_os_junk_path(rel_posix):
+            continue
+        all_files[rel_posix] = file_path
+
+    container_key = "META-INF/container.xml"
+    if container_key not in all_files:
+        raise ContainerError(ErrorCode.MISSING_OPF, "Cannot package EPUB without container.xml")
+
+    try:
+        with zipfile.ZipFile(tmp_path, "w") as zf:
+            # 1. mimetype MUST be first, uncompressed (ZIP_STORED), empty extra, exact bytes.
+            mimetype_info = _make_zip_info("mimetype", zipfile.ZIP_STORED)
+            zf.writestr(mimetype_info, b"application/epub+zip")
+
+            # 2. META-INF/container.xml written second (ZIP_DEFLATED).
+            container_info = _make_zip_info(container_key, zipfile.ZIP_DEFLATED)
+            zf.writestr(container_info, all_files[container_key].read_bytes(), compresslevel=6)
+
+            # 3. Remaining files in deterministic sorted POSIX path order.
+            remaining_keys = sorted(
+                key for key in all_files if key not in {"mimetype", container_key}
+            )
+            for rel_posix in remaining_keys:
+                _, ext = posixpath.splitext(rel_posix.lower())
+                is_raster = ext in RASTER_MEDIA_EXTS
+                if store_compressed_media_uncompressed and is_raster:
+                    compress_type = zipfile.ZIP_STORED
+                    stored_media_count += 1
+                    info = _make_zip_info(rel_posix, compress_type)
+                    zf.writestr(info, all_files[rel_posix].read_bytes())
+                else:
+                    compress_type = zipfile.ZIP_DEFLATED
+                    info = _make_zip_info(rel_posix, compress_type)
+                    zf.writestr(
+                        info,
+                        all_files[rel_posix].read_bytes(),
+                        compresslevel=6,
+                    )
+
+        os.replace(tmp_path, output_path)
+        committed = True
+    except ContainerError:
+        raise
+    except OSError as exc:
+        raise ContainerError(ErrorCode.IO_ERROR, f"Failed writing output EPUB: {exc}") from exc
+    finally:
+        if not committed:
+            tmp_path.unlink(missing_ok=True)
+
+    return stored_media_count
+
+
+__all__ = [
+    "CONTAINER_NS",
+    "DEFAULT_MAX_ENTRIES",
+    "DEFAULT_MAX_UNCOMPRESSED_BYTES",
+    "DEFLATED_TEXT_EXTS",
+    "FONT_EXTS",
+    "OS_JUNK_BASENAMES",
+    "OS_JUNK_DIRS",
+    "RASTER_MEDIA_EXTS",
+    "ContainerError",
+    "check_drm",
+    "is_kepub_filename",
+    "is_os_junk_path",
+    "is_supported_epub_filename",
+    "locate_opf_path",
+    "locate_opf_path_in_zip",
+    "repackage_epub_atomic",
+    "safe_extract_epub",
+    "validate_archive_member_path",
+    "validate_archive_safety",
+]

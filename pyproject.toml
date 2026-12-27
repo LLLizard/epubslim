@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "epubslim"
+version = "0.1.0a0"
+description = "Deterministic local EPUB optimizer for Xteink pocket e-ink readers (CLI & Pyodide Web)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+keywords = ["epub", "e-ink", "xteink", "crosspoint", "pyodide", "ebook"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: End Users/Desktop",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Text Processing :: Markup :: XML",
+]
+dependencies = [
+    "pillow>=10.0.0",
+    "lxml>=5.0.0",
+    "cssutils>=2.11.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+    "pip-audit>=2.7.0",
+]
+
+[project.scripts]
+epubslim = "epubslim.cli.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["epubslim*"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+packages = ["epubslim"]
+warn_unused_configs = true
+
+[[tool.mypy.overrides]]
+module = ["cssutils.*", "lxml.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "unit: pure offline unit tests with zero disk or network I/O",
+    "e2e: end-to-end archive, CLI, and Pyodide bundle tests",
+    "slow: slow or large-fixture tests",
+    "stress: omnibus and preset-matrix stress tests",
+]
