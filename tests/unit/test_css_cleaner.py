@@ -1,0 +1,338 @@
+"""Pure offline unit tests for epubslim.core.css_cleaner."""
+
+from __future__ import annotations
+
+import pytest
+
+from epubslim.core.contracts import CssOptions
+from epubslim.core.css_cleaner import (
+    DocumentUsage,
+    collect_declared_font_families,
+    collect_document_usage,
+    prune_opf_fonts,
+    prune_opf_stylesheets,
+    prune_xhtml_stylesheet_links,
+    sanitize_inline_styles,
+    sanitize_stylesheet,
+)
+from epubslim.core.dom_cleaner import CHAPTER_BREAK_CSS
+from epubslim.core.metadata import parse_opf
+from epubslim.core.xhtml import parse_xhtml, serialize_xhtml
+
+pytestmark = pytest.mark.unit
+
+
+def test_strip_font_face_and_dangling_font_family_preserves_monospace() -> None:
+    css = (
+        '@font-face { font-family: "CustomSerif"; src: url("../fonts/custom.ttf"); }\n'
+        'body { font-family: "CustomSerif", Georgia, serif; margin-top: 0.5em; }\n'
+        'code, pre { font-family: "Fira Code", monospace; font-size: 0.9em; }\n'
+        "blockquote { font-family: serif; font-style: italic; }\n"
+    )
+    usage = DocumentUsage(tags=frozenset({"html", "body", "code", "pre", "blockquote"}))
+
+    # Default: embedded fonts and dangling custom font-family declarations stripped.
+    res = sanitize_stylesheet(css, CssOptions(), usage=usage)
+    assert res.is_empty is False
+    assert res.font_face_removed == 1
+    assert "@font-face" not in res.css_text
+    assert "CustomSerif" not in res.css_text
+    assert "Georgia" not in res.css_text
+    assert "Fira Code" not in res.css_text
+    assert "font-family:monospace" in res.css_text
+    assert "font-family:serif" in res.css_text
+    assert "margin-top:0.5em" in res.css_text
+
+    # When remove_embedded_fonts=False, declared @font-face and its references are retained.
+    kept = sanitize_stylesheet(
+        css,
+        CssOptions(remove_embedded_fonts=False),
+        usage=usage,
+    )
+    assert kept.font_face_removed == 0
+    assert "@font-face" in kept.css_text
+    assert "CustomSerif" in kept.css_text
+
+
+def test_prune_unused_selectors_preserves_pseudos_and_active_media() -> None:
+    doc = parse_xhtml(
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title></head>'
+        b'<body><h1 id="title">H</h1><p class="intro">Hello <a href="#title">link</a></p>'
+        b"</body></html>"
+    )
+    usage = collect_document_usage([doc])
+    assert {"html", "head", "title", "body", "h1", "p", "a"} <= usage.tags
+    assert "intro" in usage.classes
+    assert "title" in usage.ids
+
+    css = (
+        ".never-used { font-style: italic; }\n"
+        "#missing-id { font-weight: bold; }\n"
+        "p.intro::first-line, .dead-class { font-variant: small-caps; }\n"
+        "a:hover { text-decoration: underline; }\n"
+        "p:not(.ghost) { text-indent: 1em; }\n"
+        "@media screen {\n"
+        "  #title { text-align: center; }\n"
+        "  .also-unused { margin-top: 1em; }\n"
+        "}\n"
+        "@media print {\n"
+        "  .print-only-missing { margin-top: 2em; }\n"
+        "}\n"
+    )
+    res = sanitize_stylesheet(css, CssOptions(), usage=usage)
+    assert res.is_empty is False
+    assert ".never-used" not in res.css_text
+    assert "#missing-id" not in res.css_text
+    assert ".dead-class" not in res.css_text
+    assert ".also-unused" not in res.css_text
+    assert "@media print" not in res.css_text
+    assert "p.intro::first-line{font-variant:small-caps}" in res.css_text
+    assert "a:hover{text-decoration:underline}" in res.css_text
+    assert "p:not(.ghost){text-indent:1em}" in res.css_text
+    assert "@media screen{#title{text-align:center}}" in res.css_text
+    assert res.rules_pruned >= 4
+
+
+def test_small_screen_sanitization_strips_colors_layout_hacks_and_excess_sizing() -> None:
+    css = (
+        "body {\n"
+        "  color: #333333;\n"
+        "  background-color: #fafafa;\n"
+        "  text-shadow: 1px 1px #000;\n"
+        "  box-shadow: 0 2px 4px #000;\n"
+        "  opacity: 0.85;\n"
+        "  text-align: justify;\n"
+        "  line-height: 1.8;\n"
+        "  font-size: 16px;\n"
+        "}\n"
+        "h1 { text-align: center; font-size: 1.5em; }\n"
+        ".epigraph { text-align: right; margin-left: 1em; padding-right: 10px; }\n"
+        ".desktop-box {\n"
+        "  position: fixed;\n"
+        "  float: left;\n"
+        "  display: flex;\n"
+        "  column-count: 2;\n"
+        "  widows: 3;\n"
+        "  orphans: 3;\n"
+        "  letter-spacing: 0.1em;\n"
+        "  word-spacing: 0.2em;\n"
+        "  width: 900px;\n"
+        "  min-width: 600px;\n"
+        "  max-width: 1000px;\n"
+        "  margin-left: 40px;\n"
+        "  padding-right: 10%;\n"
+        "  margin: 20px 40px;\n"
+        "}\n"
+        ".hidden { opacity: 0; }\n"
+        "img { max-width: 100%; width: 480px; }\n"
+    )
+    usage = DocumentUsage(
+        tags=frozenset({"body", "h1", "p", "div", "img"}),
+        classes=frozenset({"epigraph", "desktop-box", "hidden"}),
+    )
+
+    res = sanitize_stylesheet(css, CssOptions(), usage=usage)
+    assert res.is_empty is False
+    # body had only stripped properties -> entire rule pruned.
+    assert "body{" not in res.css_text
+    assert "color:" not in res.css_text
+    assert "background-color:" not in res.css_text
+    assert "text-shadow:" not in res.css_text
+    assert "box-shadow:" not in res.css_text
+    assert "opacity:0.85" not in res.css_text
+    assert "text-align:justify" not in res.css_text
+    assert "line-height:" not in res.css_text
+    assert "font-size:16px" not in res.css_text
+
+    # Preserved intentional alignment, relative heading size, subtle margins, hidden opacity, img.
+    assert "h1{text-align:center;font-size:1.5em}" in res.css_text
+    assert ".epigraph{text-align:right;margin-left:1em;padding-right:10px}" in res.css_text
+    assert ".hidden{opacity:0}" in res.css_text
+    assert "img{max-width:100%;width:480px}" in res.css_text
+
+    # Layout hacks and text-block widths removed; shorthand horizontal margin clamped to 15px.
+    assert "position:" not in res.css_text
+    assert "float:" not in res.css_text
+    assert "display:flex" not in res.css_text
+    assert "column-count:" not in res.css_text
+    assert "widows:" not in res.css_text
+    assert "orphans:" not in res.css_text
+    assert "letter-spacing:" not in res.css_text
+    assert "word-spacing:" not in res.css_text
+    assert "width:900px" not in res.css_text
+    assert "margin-left:40px" not in res.css_text
+    assert "padding-right:10%" not in res.css_text
+    assert ".desktop-box{margin:20px 15px}" in res.css_text
+    assert res.properties_pruned >= 18
+
+    # Master switch off: small-screen properties preserved.
+    passthrough = sanitize_stylesheet(
+        "p { color: #222; text-align: justify; float: left; }",
+        CssOptions(sanitize_for_small_screen=False, remove_unused_css=False),
+    )
+    assert "color:#222" in passthrough.css_text
+    assert "text-align:justify" in passthrough.css_text
+    assert "float:left" in passthrough.css_text
+
+
+def test_preserves_multilingual_direction_and_writing_mode() -> None:
+    css = (
+        "html { writing-mode: vertical-rl; -epub-writing-mode: vertical-rl; "
+        "-webkit-writing-mode: vertical-rl; }\n"
+        "body { direction: rtl; text-align: right; color: #111; }\n"
+        "rt { font-size: 0.5em; }\n"
+    )
+    usage = DocumentUsage(tags=frozenset({"html", "body", "rt"}))
+    res = sanitize_stylesheet(css, CssOptions(), usage=usage)
+    assert res.is_empty is False
+    assert "writing-mode:vertical-rl" in res.css_text
+    assert "-epub-writing-mode:vertical-rl" in res.css_text
+    assert "-webkit-writing-mode:vertical-rl" in res.css_text
+    assert "direction:rtl" in res.css_text
+    assert "text-align:right" in res.css_text
+    assert "rt{font-size:0.5em}" in res.css_text
+    assert "color:" not in res.css_text
+
+
+def test_sanitize_inline_styles_and_embedded_style_blocks() -> None:
+    xhtml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        "<head><title>Inline</title>"
+        f'<style type="text/css">{CHAPTER_BREAK_CSS}</style>'
+        '<style type="text/css">.dead { color: red; }</style>'
+        "</head>"
+        "<body>"
+        '<h1 class="epubslim-chapter-break">Ch 1</h1>'
+        '<p style="color: red; font-size: 18px; text-align: justify;">Cleaned</p>'
+        '<p style="direction: rtl; text-align: right; color: #444;">RTL</p>'
+        '<img src="a.jpg" alt="pic" style="width: 300px; box-shadow: 0 0 5px #000;"/>'
+        "</body></html>"
+    ).encode()
+    doc = parse_xhtml(xhtml)
+    usage = collect_document_usage([doc])
+
+    res = sanitize_inline_styles(doc, CssOptions(), usage=usage)
+    assert res.attrs_removed == 1
+    assert res.style_blocks_pruned == 1
+    assert res.properties_pruned >= 5
+
+    out = serialize_xhtml(doc, minify=True).decode("utf-8")
+    assert "epubslim-chapter-break{page-break-before:always;break-before:page}" in out
+    assert ".dead" not in out
+    assert "<p>Cleaned</p>" in out
+    assert 'style="direction:rtl;text-align:right"' in out
+    assert 'style="width:300px"' in out
+    assert "box-shadow" not in out
+
+
+def test_opf_font_and_empty_stylesheet_link_pruning() -> None:
+    opf_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+        b"<metadata/>"
+        b"<manifest>"
+        b'  <item id="ch1" href="text/ch01.xhtml" media-type="application/xhtml+xml"/>'
+        b'  <item id="css1" href="styles/main.css" media-type="text/css"/>'
+        b'  <item id="css2" href="styles/empty.css" media-type="text/css"/>'
+        b'  <item id="f1" href="fonts/book.ttf" media-type="font/ttf"/>'
+        b'  <item id="f2" href="fonts/alt.woff2" media-type="application/font-woff2"/>'
+        b"</manifest>"
+        b'<spine><itemref idref="ch1"/></spine>'
+        b"</package>"
+    )
+    opf_root = parse_opf(opf_xml)
+
+    font_res = prune_opf_fonts(opf_root)
+    assert font_res.removed_count == 2
+    assert font_res.removed_hrefs == ("fonts/alt.woff2", "fonts/book.ttf")
+
+    css_removed = prune_opf_stylesheets(opf_root, ["styles/empty.css"])
+    assert css_removed == 1
+
+    remaining_hrefs = [
+        el.get("href") for el in opf_root.iter() if el.tag.endswith("}item") or el.tag == "item"
+    ]
+    assert remaining_hrefs == ["text/ch01.xhtml", "styles/main.css"]
+
+    doc = parse_xhtml(
+        b'<html xmlns="http://www.w3.org/1999/xhtml">'
+        b"<head><title>T</title>"
+        b'<link rel="stylesheet" type="text/css" href="../styles/main.css"/>'
+        b'<link rel="stylesheet" type="text/css" href="../styles/empty.css"/>'
+        b"</head><body><p>Body</p></body></html>"
+    )
+    links_removed = prune_xhtml_stylesheet_links(
+        doc,
+        "OEBPS/text/ch01.xhtml",
+        {"OEBPS/styles/empty.css"},
+    )
+    assert links_removed == 1
+    out = serialize_xhtml(doc, minify=True).decode("utf-8")
+    assert "../styles/main.css" in out
+    assert "../styles/empty.css" not in out
+
+
+def test_css_shared_font_face_families_and_generic_font_shorthands() -> None:
+    fonts_css = '@font-face { font-family: "BookSerif"; src: url("../fonts/book.ttf"); }\n'
+    main_css = (
+        'p.lead { font-family: "BookSerif", serif; font-style: italic; }\n'
+        'p.missing { font-family: "GhostFont", serif; margin-top: 0.5em; }\n'
+        "h2 { font: italic bold 1.2em/1.4 serif; }\n"
+        "code { font: 0.9em monospace; }\n"
+        'blockquote { font: italic 1.1em "BookSerif", serif; }\n'
+        'pre { font: 0.9em "Fira Code", monospace; }\n'
+        'div.bad { font: bold 1.1em "GhostFont", sans-serif; }\n'
+    )
+    usage = DocumentUsage(
+        tags=frozenset({"p", "h2", "code", "blockquote", "pre", "div"}),
+        classes=frozenset({"lead", "missing", "bad"}),
+    )
+
+    shared = collect_declared_font_families([fonts_css, main_css])
+    assert shared == frozenset({"bookserif"})
+
+    # 1. With remove_embedded_fonts=False, shared @font-face families survive across stylesheets.
+    kept = sanitize_stylesheet(
+        main_css,
+        CssOptions(remove_embedded_fonts=False),
+        usage=usage,
+        declared_font_families=shared,
+    )
+    assert 'p.lead{font-family:"BookSerif", serif;font-style:italic}' in kept.css_text
+    assert 'blockquote{font:italic 1.1em "BookSerif", serif}' in kept.css_text
+    assert "GhostFont" not in kept.css_text
+    assert "h2{font:italic bold 1.2em/1.4 serif}" in kept.css_text
+    assert "code{font:0.9em monospace}" in kept.css_text
+    assert "pre{font-family:monospace}" in kept.css_text
+    assert "div.bad" not in kept.css_text
+
+    # 2. With remove_embedded_fonts=True, generic font: shorthands remain while custom ones strip.
+    stripped = sanitize_stylesheet(main_css, CssOptions(remove_embedded_fonts=True), usage=usage)
+    assert "h2{font:italic bold 1.2em/1.4 serif}" in stripped.css_text
+    assert "code{font:0.9em monospace}" in stripped.css_text
+    assert "BookSerif" not in stripped.css_text
+    assert "pre{font-family:monospace}" in stripped.css_text
+
+    # 3. Inline styles & <style> blocks honor shared @font-face families when keep-fonts is on.
+    doc = parse_xhtml(
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>F</title>'
+        b'<style type="text/css">@font-face{font-family:"LocalSans";src:url("l.ttf");}</style>'
+        b"</head><body>"
+        b"<p style=\"font-family: 'BookSerif', serif;\">Shared</p>"
+        b"<p style=\"font-family: 'LocalSans', sans-serif;\">Local</p>"
+        b'<p style="font: bold 1.1em serif;">Generic</p>'
+        b"<p style=\"font-family: 'Missing', serif;\">Dangling</p>"
+        b"</body></html>"
+    )
+    sanitize_inline_styles(
+        doc,
+        CssOptions(remove_embedded_fonts=False),
+        usage=collect_document_usage([doc]),
+        declared_font_families=shared,
+    )
+    out = serialize_xhtml(doc, minify=True).decode("utf-8")
+    assert "BookSerif" in out
+    assert "LocalSans" in out
+    assert 'style="font:bold 1.1em serif"' in out
+    assert "Missing" not in out

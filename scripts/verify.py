@@ -63,6 +63,16 @@ FORBIDDEN_WEB_IMPORTS: frozenset[str] = frozenset(
     }
 )
 
+# Narrowly scoped pip-audit ignores for upstream CVEs without a published PyPI fix yet,
+# paired with static AST guards guaranteeing the vulnerable module is unreachable in src/.
+# Remove CVE-2026-137940 once Pillow >= 13.1.0 is published on PyPI and pinned in pyproject.toml.
+UNPATCHED_UPSTREAM_IGNORED_VULNS: tuple[tuple[str, str], ...] = (
+    (
+        "CVE-2026-137940",
+        "Pillow <=13.0.0 ImageMath DoS (13.1.0 unreleased on PyPI; PIL.ImageMath banned in src/)",
+    ),
+)
+
 
 @dataclass(frozen=True)
 class StepResult:
@@ -187,7 +197,26 @@ def _check_static_security_and_boundaries() -> tuple[bool, str, str]:
         rel = path.relative_to(ROOT).as_posix()
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=rel)
+        for lineno, mod in _extract_imported_modules(tree):
+            if mod == "PIL.ImageMath" or mod.startswith("PIL.ImageMath."):
+                errors.append(
+                    f"{rel}:{lineno}: PIL.ImageMath is forbidden (mitigates CVE-2026-137940)"
+                )
         for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.ImportFrom)
+                and node.module == "PIL"
+                and any(alias.name == "ImageMath" for alias in node.names)
+            ):
+                errors.append(
+                    f"{rel}:{node.lineno}: importing ImageMath from PIL is forbidden "
+                    "(mitigates CVE-2026-137940)"
+                )
+            elif isinstance(node, ast.Attribute) and node.attr == "ImageMath":
+                errors.append(
+                    f"{rel}:{node.lineno}: PIL.ImageMath attribute access is forbidden "
+                    "(mitigates CVE-2026-137940)"
+                )
             if not isinstance(node, ast.Call):
                 continue
             func_name: str | None = None
@@ -389,12 +418,10 @@ def main(argv: list[str] | None = None) -> int:
         results.append(
             _run_callable_step("runtime deps & MIT license", _check_runtime_deps_and_license)
         )
-        results.append(
-            _run_subprocess_step(
-                "pip-audit",
-                [python, "-m", "pip_audit", "--skip-editable", "--progress-spinner", "off"],
-            )
-        )
+        audit_cmd = [python, "-m", "pip_audit", "--skip-editable", "--progress-spinner", "off"]
+        for cve_id, _ in UNPATCHED_UPSTREAM_IGNORED_VULNS:
+            audit_cmd.extend(["--ignore-vuln", cve_id])
+        results.append(_run_subprocess_step("pip-audit", audit_cmd))
 
     for res in results:
         _print_result(res, agent_mode=args.agent)

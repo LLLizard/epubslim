@@ -339,3 +339,40 @@ print(json.dumps({{"ok": True, "modules": len(sys.modules)}}))
 
     with zipfile.ZipFile(bundle_zip, "r") as zf:
         assert zf.namelist() == ["Kobo Author - Kobo Edition Book.epub"]
+
+
+def test_pipeline_handles_lowercase_meta_inf_container(tmp_path: Path) -> None:
+    src = tmp_path / "lowercase_container.epub"
+    out = tmp_path / "lowercase_container_out.epub"
+
+    # Rewrite a valid EPUB so META-INF/container.xml is stored in lowercase.
+    base_bytes = build_minimal_epub2()
+    with zipfile.ZipFile(src, "w") as out_zf:
+        from io import BytesIO
+
+        with zipfile.ZipFile(BytesIO(base_bytes), "r") as in_zf:
+            for info in in_zf.infolist():
+                data = in_zf.read(info.filename)
+                arcname = (
+                    "meta-inf/container.xml"
+                    if info.filename.lower() == "meta-inf/container.xml"
+                    else info.filename
+                )
+                out_zf.writestr(arcname, data, compress_type=info.compress_type)
+
+    inspected = inspect_epub(src)
+    assert inspected.error_code is ErrorCode.OK
+    assert inspected.metadata.title == "Minimal EPUB 2"
+
+    report = process_epub(src, out, ProcessingOptions())
+    assert report.success is True
+    assert report.error_code is ErrorCode.OK
+
+    out_bytes = out.read_bytes()
+    assert_valid_epub_zip(out_bytes, require_stored_media=True)
+    assert_opf_manifest_and_spine_valid(out_bytes)
+    with zipfile.ZipFile(out, "r") as zf:
+        names = zf.namelist()
+        assert names[0] == "mimetype"
+        assert names[1] == "META-INF/container.xml"
+        assert "meta-inf/container.xml" not in names

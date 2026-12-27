@@ -337,11 +337,29 @@ def locate_opf_path_in_zip(zf: zipfile.ZipFile) -> str:
     )
 
 
+def _find_extracted_file_ci(root_dir: Path, target_rel: str) -> tuple[str, Path] | None:
+    """Resolve an extracted file path, falling back to case-insensitive match on POSIX FS."""
+    exact = validate_archive_member_path(target_rel, root_dir)
+    if exact.is_file():
+        return target_rel, exact
+
+    target_lower = target_rel.lower()
+    for file_path in sorted(root_dir.rglob("*")):
+        if not file_path.is_file():
+            continue
+        rel_posix = file_path.relative_to(root_dir).as_posix()
+        if rel_posix.lower() == target_lower:
+            validated = validate_archive_member_path(rel_posix, root_dir)
+            return rel_posix, validated
+    return None
+
+
 def locate_opf_path(root_dir: Path) -> str:
     """Locate and validate the OPF package path inside an extracted EPUB directory."""
-    container_path = root_dir / "META-INF" / "container.xml"
-    if not container_path.is_file():
+    container_found = _find_extracted_file_ci(root_dir, "META-INF/container.xml")
+    if container_found is None:
         raise ContainerError(ErrorCode.MISSING_OPF, "Missing META-INF/container.xml")
+    _, container_path = container_found
 
     try:
         container_bytes = container_path.read_bytes()
@@ -352,13 +370,14 @@ def locate_opf_path(root_dir: Path) -> str:
         ) from exc
 
     opf_rel = _parse_opf_path_from_container(container_bytes)
-    opf_target = validate_archive_member_path(opf_rel, root_dir)
-    if not opf_target.is_file():
+    opf_found = _find_extracted_file_ci(root_dir, opf_rel)
+    if opf_found is None:
         raise ContainerError(
             ErrorCode.MISSING_OPF,
             f"OPF file {opf_rel!r} referenced by container.xml does not exist",
         )
-    return opf_rel
+    actual_opf_rel, _ = opf_found
+    return actual_opf_rel
 
 
 def _make_zip_info(arcname: str, compress_type: int) -> zipfile.ZipInfo:
@@ -395,7 +414,12 @@ def repackage_epub_atomic(
         all_files[rel_posix] = file_path
 
     container_key = "META-INF/container.xml"
-    if container_key not in all_files:
+    actual_container_key: str | None = (
+        container_key
+        if container_key in all_files
+        else next((k for k in sorted(all_files) if k.lower() == "meta-inf/container.xml"), None)
+    )
+    if actual_container_key is None:
         raise ContainerError(ErrorCode.MISSING_OPF, "Cannot package EPUB without container.xml")
 
     try:
@@ -404,13 +428,19 @@ def repackage_epub_atomic(
             mimetype_info = _make_zip_info("mimetype", zipfile.ZIP_STORED)
             zf.writestr(mimetype_info, b"application/epub+zip")
 
-            # 2. META-INF/container.xml written second (ZIP_DEFLATED).
+            # 2. META-INF/container.xml written second (ZIP_DEFLATED) under canonical path.
             container_info = _make_zip_info(container_key, zipfile.ZIP_DEFLATED)
-            zf.writestr(container_info, all_files[container_key].read_bytes(), compresslevel=6)
+            zf.writestr(
+                container_info,
+                all_files[actual_container_key].read_bytes(),
+                compresslevel=6,
+            )
 
             # 3. Remaining files in deterministic sorted POSIX path order.
             remaining_keys = sorted(
-                key for key in all_files if key not in {"mimetype", container_key}
+                key
+                for key in all_files
+                if key.lower() not in {"mimetype", "meta-inf/container.xml"}
             )
             for rel_posix in remaining_keys:
                 _, ext = posixpath.splitext(rel_posix.lower())

@@ -69,6 +69,523 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _MULTI_DASH_RE = re.compile(r"-{2,}")
 
+# Complete ISO 639-2 (T & B) -> canonical ISO 639-1 two-letter BCP-47 primary subtags.
+ISO_639_2_TO_1: dict[str, str] = {
+    "aar": "aa",
+    "abk": "ab",
+    "afr": "af",
+    "aka": "ak",
+    "alb": "sq",
+    "amh": "am",
+    "ara": "ar",
+    "arg": "an",
+    "arm": "hy",
+    "asm": "as",
+    "ava": "av",
+    "ave": "ae",
+    "aym": "ay",
+    "aze": "az",
+    "bak": "ba",
+    "bam": "bm",
+    "baq": "eu",
+    "bel": "be",
+    "ben": "bn",
+    "bih": "bh",
+    "bis": "bi",
+    "bod": "bo",
+    "bos": "bs",
+    "bre": "br",
+    "bul": "bg",
+    "bur": "my",
+    "cat": "ca",
+    "ces": "cs",
+    "cha": "ch",
+    "che": "ce",
+    "chi": "zh",
+    "chu": "cu",
+    "chv": "cv",
+    "cor": "kw",
+    "cos": "co",
+    "cre": "cr",
+    "cym": "cy",
+    "cze": "cs",
+    "dan": "da",
+    "deu": "de",
+    "div": "dv",
+    "dut": "nl",
+    "dzo": "dz",
+    "ell": "el",
+    "eng": "en",
+    "epo": "eo",
+    "est": "et",
+    "eus": "eu",
+    "ewe": "ee",
+    "fao": "fo",
+    "fas": "fa",
+    "fij": "fj",
+    "fin": "fi",
+    "fra": "fr",
+    "fre": "fr",
+    "fry": "fy",
+    "ful": "ff",
+    "geo": "ka",
+    "ger": "de",
+    "gla": "gd",
+    "gle": "ga",
+    "glg": "gl",
+    "glv": "gv",
+    "gre": "el",
+    "grn": "gn",
+    "guj": "gu",
+    "hat": "ht",
+    "hau": "ha",
+    "heb": "he",
+    "her": "hz",
+    "hin": "hi",
+    "hmo": "ho",
+    "hrv": "hr",
+    "hun": "hu",
+    "hye": "hy",
+    "ibo": "ig",
+    "ice": "is",
+    "ido": "io",
+    "iii": "ii",
+    "iku": "iu",
+    "ile": "ie",
+    "ina": "ia",
+    "ind": "id",
+    "ipk": "ik",
+    "isl": "is",
+    "ita": "it",
+    "jav": "jv",
+    "jpn": "ja",
+    "kal": "kl",
+    "kan": "kn",
+    "kas": "ks",
+    "kat": "ka",
+    "kau": "kr",
+    "kaz": "kk",
+    "khm": "km",
+    "kik": "ki",
+    "kin": "rw",
+    "kir": "ky",
+    "kom": "kv",
+    "kon": "kg",
+    "kor": "ko",
+    "kua": "kj",
+    "kur": "ku",
+    "lao": "lo",
+    "lat": "la",
+    "lav": "lv",
+    "lim": "li",
+    "lin": "ln",
+    "lit": "lt",
+    "ltz": "lb",
+    "lub": "lu",
+    "lug": "lg",
+    "mac": "mk",
+    "mah": "mh",
+    "mal": "ml",
+    "mao": "mi",
+    "mar": "mr",
+    "may": "ms",
+    "mkd": "mk",
+    "mlg": "mg",
+    "mlt": "mt",
+    "mon": "mn",
+    "mri": "mi",
+    "msa": "ms",
+    "mya": "my",
+    "nau": "na",
+    "nav": "nv",
+    "nbl": "nr",
+    "nde": "nd",
+    "ndo": "ng",
+    "nep": "ne",
+    "nld": "nl",
+    "nno": "nn",
+    "nob": "nb",
+    "nor": "no",
+    "nya": "ny",
+    "oci": "oc",
+    "oji": "oj",
+    "ori": "or",
+    "orm": "om",
+    "oss": "os",
+    "pan": "pa",
+    "per": "fa",
+    "pli": "pi",
+    "pol": "pl",
+    "por": "pt",
+    "pus": "ps",
+    "que": "qu",
+    "roh": "rm",
+    "ron": "ro",
+    "rum": "ro",
+    "run": "rn",
+    "rus": "ru",
+    "sag": "sg",
+    "san": "sa",
+    "sin": "si",
+    "slk": "sk",
+    "slo": "sk",
+    "slv": "sl",
+    "sme": "se",
+    "smo": "sm",
+    "sna": "sn",
+    "snd": "sd",
+    "som": "so",
+    "sot": "st",
+    "spa": "es",
+    "sqi": "sq",
+    "srd": "sc",
+    "srp": "sr",
+    "ssw": "ss",
+    "sun": "su",
+    "swa": "sw",
+    "swe": "sv",
+    "tah": "ty",
+    "tam": "ta",
+    "tat": "tt",
+    "tel": "te",
+    "tgk": "tg",
+    "tgl": "tl",
+    "tha": "th",
+    "tib": "bo",
+    "tir": "ti",
+    "ton": "to",
+    "tsn": "tn",
+    "tso": "ts",
+    "tuk": "tk",
+    "tur": "tr",
+    "twi": "tw",
+    "uig": "ug",
+    "ukr": "uk",
+    "urd": "ur",
+    "uzb": "uz",
+    "ven": "ve",
+    "vie": "vi",
+    "vol": "vo",
+    "wel": "cy",
+    "wln": "wa",
+    "wol": "wo",
+    "xho": "xh",
+    "yid": "yi",
+    "yor": "yo",
+    "zha": "za",
+    "zho": "zh",
+    "zul": "zu",
+}
+
+VALID_ISO_639_1: frozenset[str] = frozenset(ISO_639_2_TO_1.values())
+
+# Valid ISO 639-2 individual language codes without an ISO 639-1 equivalent (+ common BCP-47
+# 3-letter literary subtags like `yue`); excludes undetermined/unknown codes (`und`, `unk`).
+VALID_ISO_639_2_ONLY: frozenset[str] = frozenset(
+    {
+        "ace",
+        "ach",
+        "ada",
+        "ady",
+        "afh",
+        "ain",
+        "akk",
+        "ale",
+        "alt",
+        "ang",
+        "anp",
+        "arc",
+        "arn",
+        "arp",
+        "arw",
+        "ast",
+        "awa",
+        "bal",
+        "ban",
+        "bas",
+        "bej",
+        "bem",
+        "bho",
+        "bik",
+        "bin",
+        "bla",
+        "bra",
+        "bua",
+        "bug",
+        "byn",
+        "cad",
+        "car",
+        "ceb",
+        "chb",
+        "chg",
+        "chk",
+        "chm",
+        "chn",
+        "cho",
+        "chp",
+        "chr",
+        "chy",
+        "cmn",
+        "cnr",
+        "cop",
+        "crh",
+        "csb",
+        "dak",
+        "dar",
+        "del",
+        "den",
+        "dgr",
+        "din",
+        "doi",
+        "dsb",
+        "dua",
+        "dum",
+        "dyu",
+        "efi",
+        "egy",
+        "eka",
+        "elx",
+        "enm",
+        "ewo",
+        "fan",
+        "fat",
+        "fil",
+        "fon",
+        "frm",
+        "fro",
+        "frr",
+        "frs",
+        "fur",
+        "gaa",
+        "gay",
+        "gba",
+        "gez",
+        "gil",
+        "gmh",
+        "goh",
+        "gon",
+        "gor",
+        "got",
+        "grb",
+        "grc",
+        "gsw",
+        "gwi",
+        "hai",
+        "haw",
+        "hil",
+        "hit",
+        "hmn",
+        "hsb",
+        "hup",
+        "iba",
+        "ilo",
+        "inh",
+        "jbo",
+        "jpr",
+        "jrb",
+        "kaa",
+        "kab",
+        "kac",
+        "kam",
+        "kaw",
+        "kbd",
+        "kha",
+        "kho",
+        "kmb",
+        "kok",
+        "kos",
+        "kpe",
+        "krc",
+        "krl",
+        "kru",
+        "kum",
+        "kut",
+        "lad",
+        "lah",
+        "lam",
+        "lez",
+        "lol",
+        "loz",
+        "lua",
+        "lui",
+        "lun",
+        "luo",
+        "lus",
+        "mad",
+        "mag",
+        "mai",
+        "mak",
+        "man",
+        "mas",
+        "mdf",
+        "mdr",
+        "men",
+        "mga",
+        "mic",
+        "min",
+        "mnc",
+        "mni",
+        "moh",
+        "mos",
+        "mus",
+        "mwl",
+        "mwr",
+        "myv",
+        "nap",
+        "nds",
+        "new",
+        "nia",
+        "niu",
+        "nog",
+        "non",
+        "nqo",
+        "nso",
+        "nwc",
+        "nym",
+        "nyn",
+        "nyo",
+        "nzi",
+        "osa",
+        "ota",
+        "pag",
+        "pal",
+        "pam",
+        "pap",
+        "pau",
+        "peo",
+        "phn",
+        "pon",
+        "pro",
+        "raj",
+        "rap",
+        "rar",
+        "rom",
+        "rup",
+        "sad",
+        "sah",
+        "sam",
+        "sas",
+        "sat",
+        "scn",
+        "sco",
+        "sel",
+        "sga",
+        "shn",
+        "sid",
+        "sma",
+        "smj",
+        "smn",
+        "sms",
+        "snk",
+        "sog",
+        "srn",
+        "srr",
+        "suk",
+        "sus",
+        "sux",
+        "syc",
+        "syr",
+        "tem",
+        "ter",
+        "tet",
+        "tig",
+        "tiv",
+        "tkl",
+        "tlh",
+        "tli",
+        "tmh",
+        "tog",
+        "tpi",
+        "tsi",
+        "tum",
+        "tvl",
+        "tyv",
+        "udm",
+        "uga",
+        "umb",
+        "vai",
+        "vot",
+        "wal",
+        "war",
+        "was",
+        "xal",
+        "yao",
+        "yap",
+        "yue",
+        "zap",
+        "zbl",
+        "zen",
+        "zgh",
+        "zun",
+        "zza",
+    }
+)
+
+_DEPRECATED_ISO_639_1: dict[str, str] = {
+    "in": "id",
+    "iw": "he",
+    "ji": "yi",
+    "jw": "jv",
+    "mo": "ro",
+}
+
+_LANGUAGE_NAME_TO_ISO: dict[str, str] = {
+    "arabic": "ar",
+    "bulgarian": "bg",
+    "catalan": "ca",
+    "chinese": "zh",
+    "croatian": "hr",
+    "czech": "cs",
+    "danish": "da",
+    "deutsch": "de",
+    "dutch": "nl",
+    "english": "en",
+    "espanol": "es",
+    "español": "es",
+    "finnish": "fi",
+    "francais": "fr",
+    "français": "fr",
+    "french": "fr",
+    "german": "de",
+    "greek": "el",
+    "hebrew": "he",
+    "hindi": "hi",
+    "hungarian": "hu",
+    "indonesian": "id",
+    "italian": "it",
+    "italiano": "it",
+    "japanese": "ja",
+    "korean": "ko",
+    "latin": "la",
+    "nederlands": "nl",
+    "norwegian": "no",
+    "persian": "fa",
+    "polish": "pl",
+    "polski": "pl",
+    "portugues": "pt",
+    "portuguese": "pt",
+    "português": "pt",
+    "romanian": "ro",
+    "russian": "ru",
+    "serbian": "sr",
+    "slovak": "sk",
+    "slovenian": "sl",
+    "spanish": "es",
+    "swedish": "sv",
+    "thai": "th",
+    "turkish": "tr",
+    "ukrainian": "uk",
+    "vietnamese": "vi",
+}
+
+_UNDETERMINED_LANG_CODES: frozenset[str] = frozenset(
+    {"und", "mul", "zxx", "mis", "unknown", "none", "null", "n/a"}
+)
+
+_BCP47_SCRIPT_RE = re.compile(r"^[A-Za-z]{4}$")
+_BCP47_REGION_RE = re.compile(r"^(?:[A-Za-z]{2}|\d{3})$")
+_BCP47_VARIANT_RE = re.compile(r"^(?:[A-Za-z0-9]{5,8}|\d[A-Za-z0-9]{3})$")
+
 _FILENAME_CHAR_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("/", "-"),
     ("\\", "-"),
@@ -345,6 +862,104 @@ def apply_metadata_edits(opf_root: etree._Element, edits: Mapping[str, str]) -> 
     return updated
 
 
+def _normalize_single_language_tag(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+
+    lower = cleaned.lower()
+    if lower in _UNDETERMINED_LANG_CODES:
+        return None
+    if lower in _LANGUAGE_NAME_TO_ISO:
+        return _LANGUAGE_NAME_TO_ISO[lower]
+
+    # Strip optional parenthetical region labels on full language names, e.g. "Italian (Italy)".
+    if "(" in lower:
+        head = lower.split("(", 1)[0].strip()
+        if head in _LANGUAGE_NAME_TO_ISO:
+            return _LANGUAGE_NAME_TO_ISO[head]
+
+    # Reject internal whitespace or non-ASCII in structured BCP-47/locale codes.
+    if not cleaned.isascii() or any(ch.isspace() for ch in cleaned):
+        return None
+
+    parts = [part for part in cleaned.replace("_", "-").split("-") if part]
+    if not parts:
+        return None
+
+    primary_raw = parts[0].lower()
+    if primary_raw in _UNDETERMINED_LANG_CODES:
+        return None
+    if not primary_raw.isalpha():
+        return None
+
+    primary: str
+    if len(primary_raw) == 2:
+        mapped = _DEPRECATED_ISO_639_1.get(primary_raw, primary_raw)
+        if mapped not in VALID_ISO_639_1:
+            return None
+        primary = mapped
+    elif len(primary_raw) == 3:
+        if primary_raw in ISO_639_2_TO_1:
+            primary = ISO_639_2_TO_1[primary_raw]
+        elif primary_raw in VALID_ISO_639_2_ONLY:
+            primary = primary_raw
+        else:
+            return None
+    else:
+        return None
+
+    script: str | None = None
+    for subtag in parts[1:]:
+        if script is None and _BCP47_SCRIPT_RE.match(subtag):
+            script = subtag.title()
+            continue
+        if _BCP47_REGION_RE.match(subtag) or _BCP47_VARIANT_RE.match(subtag):
+            continue
+        return None
+
+    if script is not None:
+        return f"{primary}-{script}"
+    return primary
+
+
+def normalize_language_tag(raw: str | None, *, fallback: str | None = None) -> str | None:
+    """Normalize any ISO 639-1 / ISO 639-2 / locale code into a canonical BCP-47 tag.
+
+    Returns None when both raw and fallback are missing or invalid.
+    """
+    normalized = _normalize_single_language_tag(raw)
+    if normalized is not None:
+        return normalized
+    return _normalize_single_language_tag(fallback)
+
+
+def normalize_opf_language(
+    opf_root: etree._Element,
+    *,
+    default_language: str | None = None,
+) -> str | None:
+    """Validate and normalize OPF <dc:language> in-place; returns canonical BCP-47 tag or None."""
+    metadata_el = _find_metadata_el(opf_root)
+    if metadata_el is None:
+        return None
+
+    lang_el = _find_dc(metadata_el, "language")
+    existing = _clean_text(lang_el.text if lang_el is not None else None)
+    normalized = normalize_language_tag(existing, fallback=default_language)
+    if normalized is None:
+        return None
+
+    if lang_el is not None:
+        lang_el.text = normalized
+    else:
+        new_el = etree.SubElement(metadata_el, f"{{{DC_NS}}}language")
+        new_el.text = normalized
+    return normalized
+
+
 def strip_store_metadata(opf_root: etree._Element) -> int:
     """Remove store-specific, Calibre, iBooks, Kindle, and Kobo metadata tags."""
     metadata_el = _find_metadata_el(opf_root)
@@ -496,16 +1111,21 @@ __all__ = [
     "DCTERMS_NS",
     "DC_NS",
     "FILENAME_TEMPLATE_FIELDS",
+    "ISO_639_2_TO_1",
     "MAX_FILENAME_LENGTH",
     "MAX_TEMPLATE_LENGTH",
     "OPF_NS",
     "STORE_META_NAMES",
     "STORE_META_PREFIXES",
+    "VALID_ISO_639_1",
+    "VALID_ISO_639_2_ONLY",
     "apply_metadata_edits",
     "extract_metadata",
     "find_cover_id",
     "format_output_filename",
     "merge_metadata_snapshot",
+    "normalize_language_tag",
+    "normalize_opf_language",
     "parse_opf",
     "sanitize_filename",
     "serialize_opf",
