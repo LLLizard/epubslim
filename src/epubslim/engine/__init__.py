@@ -5,8 +5,10 @@ from __future__ import annotations
 from epubslim.engine.container import (
     DEFAULT_MAX_ENTRIES,
     DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    EPUB_JUNK_BASENAMES,
     ContainerError,
     check_drm,
+    is_epub_junk_path,
     is_kepub_filename,
     is_os_junk_path,
     is_supported_epub_filename,
@@ -22,9 +24,11 @@ from epubslim.engine.pipeline import inspect_epub, process_epub
 __all__ = [
     "DEFAULT_MAX_ENTRIES",
     "DEFAULT_MAX_UNCOMPRESSED_BYTES",
+    "EPUB_JUNK_BASENAMES",
     "ContainerError",
     "check_drm",
     "inspect_epub",
+    "is_epub_junk_path",
     "is_kepub_filename",
     "is_os_junk_path",
     "is_supported_epub_filename",

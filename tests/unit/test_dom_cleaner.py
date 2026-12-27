@@ -297,3 +297,36 @@ def test_clean_dom_preserves_inline_style_noise_classes_and_unwrap_empty_spans()
     assert unwrapped == 3
     out = serialize_xhtml(post_step9, minify=True).decode("utf-8")
     assert '<p>A <em>bold</em> <span dir="rtl">مرحبا</span> B</p>' in out
+
+
+def test_clean_dom_preserves_role_doc_toc_only_on_nav_elements() -> None:
+    nav_raw = (
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        "<head><title>Nav</title></head>"
+        "<body>"
+        '<nav id="landmarks" role="doc-landmarks" aria-label="Landmarks">'
+        '  <ol><li><a href="ch01.xhtml">Start</a></li></ol>'
+        "</nav>"
+        '<nav id="contents" role="doc-toc" aria-label="TOC" data-x="1">'
+        '  <h1 role="doc-title">Contents</h1>'
+        '  <ol><li><a href="ch01.xhtml">Ch 1</a></li></ol>'
+        "</nav>"
+        "</body></html>"
+    )
+    nav_doc = parse_xhtml(nav_raw)
+    clean_dom(nav_doc, DomOptions(), is_nav=True)
+
+    navs = {el.get("id"): el for el in nav_doc.findall(f".//{{{XHTML_NS}}}nav")}
+    assert navs["contents"].get("role") == "doc-toc"
+    assert navs["contents"].get("aria-label") is None
+    assert navs["contents"].get("data-x") is None
+    assert navs["landmarks"].get("role") is None
+    h1 = nav_doc.find(f".//{{{XHTML_NS}}}h1")
+    assert h1 is not None
+    assert h1.get("role") is None
+
+    # In regular spine chapters (is_nav=False), role="doc-toc" is still stripped.
+    chapter_doc = parse_xhtml(nav_raw)
+    clean_dom(chapter_doc, DomOptions(), is_nav=False)
+    ch_navs = {el.get("id"): el for el in chapter_doc.findall(f".//{{{XHTML_NS}}}nav")}
+    assert ch_navs["contents"].get("role") is None

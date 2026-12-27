@@ -6,6 +6,7 @@ All XML parsers explicitly disable external entity resolution and DTD loading.
 
 from __future__ import annotations
 
+import posixpath
 import re
 import string
 import unicodedata
@@ -68,6 +69,8 @@ _YEAR_RE = re.compile(r"\b(\d{4})\b")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _MULTI_DASH_RE = re.compile(r"-{2,}")
+_PERCENT_HEX_RE = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
+_EXTERNAL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 # Complete ISO 639-2 (T & B) -> canonical ISO 639-1 two-letter BCP-47 primary subtags.
 ISO_639_2_TO_1: dict[str, str] = {
@@ -1107,6 +1110,57 @@ def format_output_filename(
     return f"{sanitized}.epub"
 
 
+def _unquote_percent(value: str) -> str:
+    if "%" not in value:
+        return value
+
+    def _decode(match: re.Match[str]) -> str:
+        hex_str = match.group(0).replace("%", "")
+        try:
+            return bytes.fromhex(hex_str).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return match.group(0)
+
+    return _PERCENT_HEX_RE.sub(_decode, value)
+
+
+def collect_opf_manifest_paths(opf_root: etree._Element, opf_rel_path: str) -> frozenset[str]:
+    """Return normalized archive paths for the OPF file and all valid <manifest> items."""
+    norm_opf = posixpath.normpath(opf_rel_path.strip())
+    paths: set[str] = set()
+    if norm_opf and norm_opf not in {".", ".."} and not norm_opf.startswith("../"):
+        paths.add(norm_opf)
+    opf_dir = posixpath.dirname(norm_opf)
+
+    manifest: etree._Element | None = None
+    for el in opf_root.iter():
+        if _local_name(el.tag) == "manifest":
+            manifest = el
+            break
+    if manifest is None:
+        return frozenset(paths)
+
+    for item in manifest:
+        if _local_name(item.tag) != "item":
+            continue
+        raw_href = (item.get("href") or "").strip()
+        if not raw_href or raw_href.startswith("#") or _EXTERNAL_SCHEME_RE.match(raw_href):
+            continue
+        path_part = raw_href.split("#", 1)[0].split("?", 1)[0].strip()
+        if not path_part:
+            continue
+        unquoted = _unquote_percent(path_part)
+        if unquoted.startswith("/") or "\x00" in unquoted or "\\" in unquoted:
+            continue
+        joined = posixpath.join(opf_dir, unquoted) if opf_dir and opf_dir != "." else unquoted
+        resolved = posixpath.normpath(joined)
+        if resolved in {"", "."} or resolved == ".." or resolved.startswith("../"):
+            continue
+        paths.add(resolved)
+
+    return frozenset(paths)
+
+
 __all__ = [
     "DCTERMS_NS",
     "DC_NS",
@@ -1120,6 +1174,7 @@ __all__ = [
     "VALID_ISO_639_1",
     "VALID_ISO_639_2_ONLY",
     "apply_metadata_edits",
+    "collect_opf_manifest_paths",
     "extract_metadata",
     "find_cover_id",
     "format_output_filename",

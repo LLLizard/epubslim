@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -38,6 +42,7 @@ pytestmark = pytest.mark.e2e
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 BUILD_WEB_SCRIPT = REPO_ROOT / "scripts" / "build_web.py"
+VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify.py"
 
 
 def test_passthrough_epub2_and_epub3_structure_and_stored_media(tmp_path: Path) -> None:
@@ -376,3 +381,154 @@ def test_pipeline_handles_lowercase_meta_inf_container(tmp_path: Path) -> None:
         assert names[0] == "mimetype"
         assert names[1] == "META-INF/container.xml"
         assert "meta-inf/container.xml" not in names
+
+
+def test_process_epub_maps_unexpected_exception_to_internal_error_and_cleans_temp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scratch_dir = tmp_path / "scratch"
+    scratch_dir.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch_dir))
+
+    src = tmp_path / "fault.epub"
+    out = tmp_path / "fault_out.epub"
+    raw_bytes = build_minimal_epub3()
+    src.write_bytes(raw_bytes)
+
+    saw_work_dir = False
+
+    def _fail_mid_pipeline(ev: ProgressEvent) -> None:
+        nonlocal saw_work_dir
+        if ev.step_id == "package":
+            saw_work_dir = bool(list(scratch_dir.glob("epubslim-work-*")))
+            raise RuntimeError("simulated internal pipeline crash")
+
+    report = process_epub(src, out, ProcessingOptions(), progress_callback=_fail_mid_pipeline)
+
+    assert saw_work_dir is True
+    assert report.success is False
+    assert report.error_code is ErrorCode.INTERNAL_ERROR
+    assert report.error_message is not None
+    assert "simulated internal pipeline crash" in report.error_message
+    assert report.original_size == len(raw_bytes)
+    assert not out.exists()
+    assert not list(scratch_dir.glob("epubslim-work-*"))
+    assert not list(tmp_path.glob(".epubslim-*.tmp"))
+    assert src.read_bytes() == raw_bytes
+
+
+def test_inspect_epub_case_insensitive_zip_member_lookups(tmp_path: Path) -> None:
+    src = tmp_path / "mixed_case_members.epub"
+    base_bytes = build_minimal_epub3()
+    expected_cover_bytes = b""
+
+    with (
+        zipfile.ZipFile(io.BytesIO(base_bytes), "r") as in_zf,
+        zipfile.ZipFile(src, "w") as out_zf,
+    ):
+        for info in in_zf.infolist():
+            data = in_zf.read(info.filename)
+            arcname = info.filename
+            if info.filename == "OEBPS/text/ch01.xhtml":
+                arcname = "OEBPS/TEXT/CH01.XHTML"
+                data = data.replace(
+                    b"<p>",
+                    b'<p><span class="koboSpan" id="kobo.1.1">',
+                    1,
+                ).replace(b"</p>", b"</span></p>", 1)
+            elif info.filename == "OEBPS/text/ch02.xhtml":
+                arcname = "OEBPS/TEXT/CH02.XHTML"
+            elif info.filename == "OEBPS/toc.ncx":
+                arcname = "OEBPS/TOC.NCX"
+            elif info.filename == "OEBPS/nav.xhtml":
+                arcname = "OEBPS/NAV.XHTML"
+            elif info.filename == "OEBPS/images/cover.jpg":
+                arcname = "OEBPS/IMAGES/COVER.JPG"
+                expected_cover_bytes = data
+            out_zf.writestr(arcname, data, compress_type=info.compress_type)
+
+    assert expected_cover_bytes
+    inspected = inspect_epub(src, include_cover_b64=True)
+    assert inspected.error_code is ErrorCode.OK
+    assert inspected.has_drm is False
+    assert inspected.diagnostics.chapter_count == 2
+    assert inspected.diagnostics.max_chapter_kb > 0
+    assert inspected.diagnostics.has_toc_ncx is True
+    assert inspected.diagnostics.has_nav_xhtml is True
+    assert inspected.is_kepub is True
+    assert inspected.metadata.cover_data_b64 is not None
+    assert base64.b64decode(inspected.metadata.cover_data_b64) == expected_cover_bytes
+
+
+def test_verify_runner_full_no_duplicate_pytest_and_no_stale_fallbacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    verify_source = VERIFY_SCRIPT.read_text(encoding="utf-8")
+    assert "S1-03" not in verify_source
+    assert "not yet scaffolded" not in verify_source
+
+    spec = importlib.util.spec_from_file_location("epubslim_verify_runner", VERIFY_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    verify_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = verify_mod
+    try:
+        spec.loader.exec_module(verify_mod)
+
+        parser = verify_mod.build_parser()
+
+        fast_steps = verify_mod.plan_steps(parser.parse_args(["--fast"]), sys.executable)
+        fast_pytest = [s for s in fast_steps if s.cmd and "pytest" in s.cmd]
+        assert len(fast_pytest) == 1
+        assert "tests/unit" in fast_pytest[0].cmd
+
+        std_steps = verify_mod.plan_steps(parser.parse_args([]), sys.executable)
+        std_pytest = [s for s in std_steps if s.cmd and "pytest" in s.cmd]
+        assert len(std_pytest) == 2
+        assert "tests/unit" in std_pytest[0].cmd
+        assert "tests/e2e" in std_pytest[1].cmd
+        assert any(s.name == "web bundle build" for s in std_steps)
+
+        full_steps = verify_mod.plan_steps(parser.parse_args(["--full"]), sys.executable)
+        full_names = [s.name for s in full_steps]
+        full_pytest = [s for s in full_steps if s.cmd and "pytest" in s.cmd]
+        assert len(full_pytest) == 1
+        assert full_pytest[0].name == "full test suite"
+        assert "tests" in full_pytest[0].cmd
+        assert "unit tests" not in full_names
+        assert "e2e tests" not in full_names
+        assert "web bundle build" in full_names
+        assert "preset matrix validation" in full_names
+
+        sec_steps = verify_mod.plan_steps(parser.parse_args(["--security"]), sys.executable)
+        assert [s.name for s in sec_steps] == [
+            "static security & boundaries",
+            "runtime deps & MIT license",
+            "pip-audit",
+        ]
+
+        full_sec_steps = verify_mod.plan_steps(
+            parser.parse_args(["--full", "--security"]), sys.executable
+        )
+        full_sec_pytest = [s for s in full_sec_steps if s.cmd and "pytest" in s.cmd]
+        assert len(full_sec_pytest) == 1
+        assert "pip-audit" in [s.name for s in full_sec_steps]
+
+        # Missing E2E directory or build_web.py must fail explicitly (no green fallback).
+        monkeypatch.setattr(verify_mod, "E2E_TESTS_DIR", tmp_path / "missing_e2e")
+        monkeypatch.setattr(verify_mod, "BUILD_WEB_SCRIPT", tmp_path / "missing_build_web.py")
+
+        missing_std = {
+            s.name: s for s in verify_mod.plan_steps(parser.parse_args([]), sys.executable)
+        }
+        assert verify_mod._execute_step(missing_std["e2e tests"]).passed is False
+        assert verify_mod._execute_step(missing_std["web bundle build"]).passed is False
+
+        missing_full = {
+            s.name: s for s in verify_mod.plan_steps(parser.parse_args(["--full"]), sys.executable)
+        }
+        assert verify_mod._execute_step(missing_full["web bundle build"]).passed is False
+        assert verify_mod._execute_step(missing_full["full test suite"]).passed is False
+    finally:
+        sys.modules.pop(spec.name, None)

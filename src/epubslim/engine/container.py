@@ -15,6 +15,7 @@ import urllib.parse
 import uuid
 import zipfile
 import zlib
+from collections.abc import Collection
 from pathlib import Path
 
 from lxml import etree
@@ -33,6 +34,9 @@ DEFLATED_TEXT_EXTS: frozenset[str] = frozenset(
 FONT_EXTS: frozenset[str] = frozenset({".ttf", ".otf", ".woff", ".woff2", ".eot"})
 OS_JUNK_BASENAMES: frozenset[str] = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 OS_JUNK_DIRS: frozenset[str] = frozenset({"__macosx", ".git", ".svn"})
+EPUB_JUNK_BASENAMES: frozenset[str] = frozenset(
+    {"itunesmetadata.plist", "itunesartwork", "calibre_bookmarks.txt"}
+)
 
 CONTAINER_NS = {"c": "urn:oasis:names:tc:opendocument:xmlns:container"}
 
@@ -81,6 +85,13 @@ def is_os_junk_path(arcname: str) -> bool:
     if any(part in OS_JUNK_DIRS for part in parts):
         return True
     return bool(parts and parts[-1] in OS_JUNK_BASENAMES)
+
+
+def is_epub_junk_path(arcname: str) -> bool:
+    """Return True for known reader/store junk files (e.g. iTunes/Calibre state files)."""
+    normalized = arcname.replace("\\", "/")
+    parts = [part.lower() for part in normalized.split("/") if part]
+    return bool(parts and parts[-1] in EPUB_JUNK_BASENAMES)
 
 
 def validate_archive_member_path(arcname: str, dest_dir: Path) -> Path:
@@ -394,8 +405,16 @@ def repackage_epub_atomic(
     output_path: Path,
     *,
     store_compressed_media_uncompressed: bool = True,
+    allowed_arc_paths: Collection[str] | None = None,
 ) -> int:
     """Repackage an extracted EPUB into an MCU-friendly archive and commit via os.replace().
+
+    When ``allowed_arc_paths`` is provided, excludes unreferenced non-manifest orphan files
+    outside ``META-INF/`` while always preserving ``mimetype``, legitimate ``META-INF/*``
+    files, and every path listed in ``allowed_arc_paths`` (matched case-insensitively).
+    OS junk and known reader junk (such as ``iTunesMetadata.plist`` and
+    ``calibre_bookmarks.txt``) are always excluded unless explicitly listed in
+    ``allowed_arc_paths``.
 
     Returns the count of raster media entries written with ZIP_STORED.
     """
@@ -404,12 +423,30 @@ def repackage_epub_atomic(
     committed = False
     stored_media_count = 0
 
+    allowed_lower: set[str] | None = (
+        {posixpath.normpath(p).lower() for p in allowed_arc_paths}
+        if allowed_arc_paths is not None
+        else None
+    )
+
     all_files: dict[str, Path] = {}
     for file_path in source_dir.rglob("*"):
         if not file_path.is_file():
             continue
         rel_posix = file_path.relative_to(source_dir).as_posix()
         if is_os_junk_path(rel_posix):
+            continue
+        norm_lower = posixpath.normpath(rel_posix).lower()
+        if is_epub_junk_path(rel_posix) and (
+            allowed_lower is None or norm_lower not in allowed_lower
+        ):
+            continue
+        if (
+            allowed_lower is not None
+            and norm_lower != "mimetype"
+            and not norm_lower.startswith("meta-inf/")
+            and norm_lower not in allowed_lower
+        ):
             continue
         all_files[rel_posix] = file_path
 
@@ -477,12 +514,14 @@ __all__ = [
     "DEFAULT_MAX_ENTRIES",
     "DEFAULT_MAX_UNCOMPRESSED_BYTES",
     "DEFLATED_TEXT_EXTS",
+    "EPUB_JUNK_BASENAMES",
     "FONT_EXTS",
     "OS_JUNK_BASENAMES",
     "OS_JUNK_DIRS",
     "RASTER_MEDIA_EXTS",
     "ContainerError",
     "check_drm",
+    "is_epub_junk_path",
     "is_kepub_filename",
     "is_os_junk_path",
     "is_supported_epub_filename",

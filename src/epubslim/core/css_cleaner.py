@@ -1059,7 +1059,7 @@ def sanitize_inline_styles(
         if css_res.is_empty and options.prune_empty_stylesheets:
             _remove_preserving_tail(el)
             result.style_blocks_pruned += 1
-        elif not css_res.is_empty:
+        else:
             el.text = css_res.css_text.strip()
 
     # 2. Inline style="..." attributes.

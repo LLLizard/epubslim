@@ -336,3 +336,23 @@ def test_css_shared_font_face_families_and_generic_font_shorthands() -> None:
     assert "LocalSans" in out
     assert 'style="font:bold 1.1em serif"' in out
     assert "Missing" not in out
+
+
+def test_sanitize_inline_styles_clears_emptied_style_when_prune_disabled() -> None:
+    doc = parse_xhtml(
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title>'
+        b'<style type="text/css">'
+        b".bg { background-image: url('../images/bg.jpg'); color: #111; }"
+        b"</style></head>"
+        b'<body><div class="bg">Hello</div></body></html>'
+    )
+    res = sanitize_inline_styles(
+        doc,
+        CssOptions(prune_empty_stylesheets=False),
+        usage=collect_document_usage([doc]),
+    )
+    assert res.style_blocks_pruned == 0
+    assert res.properties_pruned >= 2
+    out = serialize_xhtml(doc, minify=True).decode("utf-8")
+    assert "bg.jpg" not in out
+    assert "background-image" not in out

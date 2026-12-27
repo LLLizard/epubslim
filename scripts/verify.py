@@ -3,7 +3,7 @@
 Tiers:
     --fast      : ruff check, ruff format --check, mypy src/, pure unit tests
     (default)   : --fast + E2E suite + static web bundle build check
-    --full      : standard + full test suite + all-preset/device matrix check
+    --full      : lint/typecheck + web bundle build + preset/device matrix + single-pass full suite
     --security  : static boundary/XXE/zip-slip audit + runtime dependency/license + pip-audit
 
 The --agent flag is composable with every tier: it prints one concise
@@ -81,6 +81,14 @@ class StepResult:
     duration_s: float
     output: str = ""
     note: str = ""
+
+
+@dataclass(frozen=True)
+class PlannedStep:
+    name: str
+    cmd: list[str] | None = None
+    fn: Callable[[], tuple[bool, str, str]] | None = None
+    failure_output: str = ""
 
 
 def resolve_python() -> str:
@@ -346,10 +354,8 @@ def _print_result(result: StepResult, *, agent_mode: bool) -> None:
         print(result.output)
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    python = resolve_python()
-    results: list[StepResult] = []
+def plan_steps(args: argparse.Namespace, python: str) -> list[PlannedStep]:
+    steps: list[PlannedStep] = []
 
     run_security_only = args.security and not args.fast and not args.full
     run_fast = not run_security_only
@@ -357,71 +363,135 @@ def main(argv: list[str] | None = None) -> int:
     run_full = args.full
 
     if run_fast:
-        results.append(
-            _run_subprocess_step(
-                "ruff check", [python, "-m", "ruff", "check", "src", "tests", "scripts"]
+        steps.append(
+            PlannedStep(
+                name="ruff check",
+                cmd=[python, "-m", "ruff", "check", "src", "tests", "scripts"],
             )
         )
-        results.append(
-            _run_subprocess_step(
-                "ruff format",
-                [python, "-m", "ruff", "format", "--check", "src", "tests", "scripts"],
+        steps.append(
+            PlannedStep(
+                name="ruff format",
+                cmd=[python, "-m", "ruff", "format", "--check", "src", "tests", "scripts"],
             )
         )
-        results.append(_run_subprocess_step("mypy src", [python, "-m", "mypy", "src"]))
-        results.append(
-            _run_subprocess_step("unit tests", [python, "-m", "pytest", "tests/unit", "-q"])
-        )
-
-    if run_standard:
-        if _has_test_files(E2E_TESTS_DIR):
-            results.append(
-                _run_subprocess_step("e2e tests", [python, "-m", "pytest", "tests/e2e", "-q"])
-            )
-        else:
-            results.append(
-                StepResult(
-                    name="e2e tests",
-                    passed=True,
-                    duration_s=0.0,
-                    note="not yet scaffolded (scheduled in S1-03)",
+        steps.append(PlannedStep(name="mypy src", cmd=[python, "-m", "mypy", "src"]))
+        if not run_full:
+            steps.append(
+                PlannedStep(
+                    name="unit tests",
+                    cmd=[
+                        python,
+                        "-m",
+                        "pytest",
+                        "tests/unit",
+                        "-m",
+                        "not slow and not stress",
+                        "-q",
+                    ],
                 )
             )
+
+    if run_standard:
+        if not run_full:
+            if _has_test_files(E2E_TESTS_DIR):
+                steps.append(
+                    PlannedStep(
+                        name="e2e tests",
+                        cmd=[
+                            python,
+                            "-m",
+                            "pytest",
+                            "tests/e2e",
+                            "-m",
+                            "not slow and not stress",
+                            "-q",
+                        ],
+                    )
+                )
+            else:
+                steps.append(
+                    PlannedStep(
+                        name="e2e tests",
+                        failure_output=f"No E2E test files found in {E2E_TESTS_DIR}",
+                    )
+                )
         if BUILD_WEB_SCRIPT.is_file():
-            results.append(
-                _run_subprocess_step("web bundle build", [python, str(BUILD_WEB_SCRIPT)])
-            )
+            steps.append(PlannedStep(name="web bundle build", cmd=[python, str(BUILD_WEB_SCRIPT)]))
         else:
-            results.append(
-                StepResult(
+            steps.append(
+                PlannedStep(
                     name="web bundle build",
-                    passed=True,
-                    duration_s=0.0,
-                    note="not yet scaffolded (scheduled in S1-03)",
+                    failure_output=f"Web bundle build script not found: {BUILD_WEB_SCRIPT}",
                 )
             )
 
     if run_full:
-        results.append(
-            _run_subprocess_step("preset matrix validation", _build_preset_matrix_command(python))
-        )
-        results.append(
-            _run_subprocess_step("full test suite", [python, "-m", "pytest", "tests", "-q"])
-        )
-
-    if args.security:
-        results.append(
-            _run_callable_step(
-                "static security & boundaries", _check_static_security_and_boundaries
+        steps.append(
+            PlannedStep(
+                name="preset matrix validation",
+                cmd=_build_preset_matrix_command(python),
             )
         )
-        results.append(
-            _run_callable_step("runtime deps & MIT license", _check_runtime_deps_and_license)
+        if not _has_test_files(UNIT_TESTS_DIR) or not _has_test_files(E2E_TESTS_DIR):
+            steps.append(
+                PlannedStep(
+                    name="full test suite",
+                    failure_output=(
+                        f"Expected unit and E2E tests under {UNIT_TESTS_DIR} and {E2E_TESTS_DIR}"
+                    ),
+                )
+            )
+        else:
+            steps.append(
+                PlannedStep(name="full test suite", cmd=[python, "-m", "pytest", "tests", "-q"])
+            )
+
+    if args.security:
+        steps.append(
+            PlannedStep(
+                name="static security & boundaries",
+                fn=_check_static_security_and_boundaries,
+            )
+        )
+        steps.append(
+            PlannedStep(
+                name="runtime deps & MIT license",
+                fn=_check_runtime_deps_and_license,
+            )
         )
         audit_cmd = [python, "-m", "pip_audit", "--skip-editable", "--progress-spinner", "off"]
         for cve_id, _ in UNPATCHED_UPSTREAM_IGNORED_VULNS:
             audit_cmd.extend(["--ignore-vuln", cve_id])
-        results.append(_run_subprocess_step("pip-audit", audit_cmd))
+        steps.append(PlannedStep(name="pip-audit", cmd=audit_cmd))
+
+    return steps
+
+
+def _execute_step(step: PlannedStep) -> StepResult:
+    if step.failure_output:
+        return StepResult(
+            name=step.name,
+            passed=False,
+            duration_s=0.0,
+            output=step.failure_output,
+        )
+    if step.cmd is not None:
+        return _run_subprocess_step(step.name, step.cmd)
+    if step.fn is not None:
+        return _run_callable_step(step.name, step.fn)
+    return StepResult(
+        name=step.name,
+        passed=False,
+        duration_s=0.0,
+        output=f"Misconfigured verification step: {step.name}",
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    python = resolve_python()
+    results = [_execute_step(step) for step in plan_steps(args, python)]
 
     for res in results:
         _print_result(res, agent_mode=args.agent)

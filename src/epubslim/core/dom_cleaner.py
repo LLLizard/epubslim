@@ -407,6 +407,8 @@ def _clean_kobo_spans(doc: etree._Element, referenced_ids: set[str]) -> int:
 def _strip_unnecessary_attrs(
     doc: etree._Element,
     used_css_classes: set[str] | None,
+    *,
+    is_nav: bool = False,
 ) -> int:
     removed = 0
     for el in doc.iter():
@@ -433,6 +435,13 @@ def _strip_unnecessary_attrs(
                 continue
 
             attr_local = local_name(key_str).lower()
+            if (
+                is_nav
+                and attr_local == "role"
+                and local_name(el.tag).lower() == "nav"
+                and "doc-toc" in (el.get(key_str) or "").lower().split()
+            ):
+                continue
             if (
                 attr_local.startswith("data-")
                 or attr_local.startswith("aria-")
@@ -634,7 +643,7 @@ def clean_dom(
         result.spans_unwrapped += _clean_kobo_spans(doc, ref_id_set)
 
     if options.strip_unnecessary_attrs:
-        result.attrs_removed = _strip_unnecessary_attrs(doc, css_class_set)
+        result.attrs_removed = _strip_unnecessary_attrs(doc, css_class_set, is_nav=is_nav)
 
     if options.unwrap_redundant_spans:
         result.spans_unwrapped += _unwrap_redundant_wrappers(doc, is_nav=is_nav)
