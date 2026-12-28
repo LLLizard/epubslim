@@ -1,0 +1,234 @@
+"""End-to-end tests for epubslim.web.api lifecycle and static Pyodide Web UI bundle."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+from tests.testkit import (
+    assert_opf_manifest_and_spine_valid,
+    assert_toc_targets_resolve,
+    assert_valid_epub_zip,
+    assert_valid_xhtml_documents,
+    build_drm_epub,
+    build_kepub_epub,
+    build_minimal_epub2,
+    build_oversized_chapter_epub,
+)
+
+from epubslim.core.contracts import ErrorCode
+from epubslim.web.api import build_zip, inspect_upload, run_process
+
+pytestmark = pytest.mark.e2e
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+BUILD_WEB_SCRIPT = REPO_ROOT / "scripts" / "build_web.py"
+
+
+def _extract_js_locale_keys(source: str, locale: str) -> set[str]:
+    """Extract top-level string keys from MESSAGES.<locale> in static/i18n.js."""
+    marker = f"  {locale}: {{"
+    start = source.index(marker) + len(marker)
+    # Find matching closing brace at indentation level 2 ("  },")
+    end = source.index("\n  },", start)
+    block = source[start:end]
+    return set(re.findall(r"^\s{4}([a-z][a-z0-9_]*)\s*:", block, flags=re.MULTILINE))
+
+
+def test_web_api_lifecycle_inspect_process_edits_and_build_zip(tmp_path: Path) -> None:
+    book1_in = tmp_path / "novel.epub"
+    book2_in = tmp_path / "story.kepub.epub"
+    drm_in = tmp_path / "protected.epub"
+
+    book1_bytes = build_oversized_chapter_epub()
+    book2_bytes = build_kepub_epub()
+    drm_bytes = build_drm_epub("rights")
+
+    book1_in.write_bytes(book1_bytes)
+    book2_in.write_bytes(book2_bytes)
+    drm_in.write_bytes(drm_bytes)
+
+    # 1. Inspect valid books + DRM book
+    insp1 = inspect_upload(str(book1_in), "novel.epub", len(book1_bytes))
+    assert insp1["error_code"] == ErrorCode.OK.value
+    assert insp1["has_drm"] is False
+    assert insp1["diagnostics"]["max_chapter_kb"] > 120
+
+    insp2 = inspect_upload(str(book2_in), "story.kepub.epub", len(book2_bytes))
+    assert insp2["error_code"] == ErrorCode.OK.value
+    assert insp2["is_kepub"] is True
+
+    insp_drm = inspect_upload(str(drm_in), "protected.epub", len(drm_bytes))
+    assert insp_drm["has_drm"] is True
+    assert insp_drm["error_code"] == ErrorCode.DRM_PROTECTED.value
+
+    # 2. Process both valid books via web/api.py with metadata edits & progress events
+    out1 = tmp_path / "out1.epub"
+    out2 = tmp_path / "out2.epub"
+    events1: list[dict[str, object]] = []
+    report1 = run_process(
+        input_path=str(book1_in),
+        output_path=str(out1),
+        filename="novel.epub",
+        params={
+            "device": "x4",
+            "preset": "balanced",
+            "metadata": {
+                "filename_format": "author-title",
+                "edits": {"title": "Edited Novel", "author": "Jane Doe"},
+            },
+        },
+        progress_callback=events1.append,
+    )
+    assert report1["success"] is True
+    assert report1["output_filename"] == "Jane Doe - Edited Novel.epub"
+    assert report1["stats"]["chapters_split"] >= 1
+    assert events1 and events1[-1]["percent"] == 100
+
+    out1_bytes = out1.read_bytes()
+    assert_valid_epub_zip(out1_bytes, require_stored_media=True)
+    assert_opf_manifest_and_spine_valid(out1_bytes)
+    assert_valid_xhtml_documents(out1_bytes)
+    assert_toc_targets_resolve(out1_bytes)
+
+    report2 = run_process(
+        input_path=str(book2_in),
+        output_path=str(out2),
+        filename="story.kepub.epub",
+        params={"device": "x3", "preset": "text_only"},
+    )
+    assert report2["success"] is True
+    assert report2["stats"]["spans_unwrapped"] >= 1
+    out2_bytes = out2.read_bytes()
+    assert_valid_epub_zip(out2_bytes, require_stored_media=True)
+    assert_opf_manifest_and_spine_valid(out2_bytes)
+    assert_valid_xhtml_documents(out2_bytes)
+
+    # 3. Package into ZIP with duplicate filename deduplication
+    bundle_zip = tmp_path / "batch.zip"
+    build_zip(
+        [
+            (str(out1), report1["output_filename"]),
+            (str(out2), report1["output_filename"]),  # intentional collision
+        ],
+        str(bundle_zip),
+    )
+    with zipfile.ZipFile(bundle_zip, "r") as zf:
+        names = zf.namelist()
+        assert names == [
+            "Jane Doe - Edited Novel.epub",
+            "Jane Doe - Edited Novel (2).epub",
+        ]
+        assert zf.read(names[0]) == out1_bytes
+        assert zf.read(names[1]) == out2_bytes
+
+    # 4. Empty or missing entries must raise ValueError and leave no partial zip behind
+    empty_zip = tmp_path / "empty.zip"
+    with pytest.raises(ValueError, match="No processed EPUB files"):
+        build_zip([(str(tmp_path / "missing.epub"), "missing.epub")], str(empty_zip))
+    assert not empty_zip.exists()
+    assert not list(tmp_path.glob(".epubslim-zip-*.tmp"))
+
+
+def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    proc = subprocess.run(
+        [sys.executable, str(BUILD_WEB_SCRIPT), "--output-dir", str(dist_dir)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"build_web.py failed:\n{proc.stdout}\n{proc.stderr}"
+
+    # Verify required static assets exist in dist/
+    index_path = dist_dir / "index.html"
+    worker_path = dist_dir / "static" / "worker.js"
+    app_path = dist_dir / "static" / "app.js"
+    style_path = dist_dir / "static" / "style.css"
+    i18n_path = dist_dir / "static" / "i18n.js"
+    wheel_path = dist_dir / "static" / "wheels" / "cssutils-2.11.1-py3-none-any.whl"
+    manifest_path = dist_dir / "py" / "manifest.json"
+
+    for required in (
+        index_path,
+        worker_path,
+        app_path,
+        style_path,
+        i18n_path,
+        wheel_path,
+        manifest_path,
+        dist_dir / "_headers",
+        dist_dir / ".nojekyll",
+    ):
+        assert required.is_file(), f"Missing static bundle asset: {required}"
+
+    # Verify worker.js contract: pinned Pyodide, mkdirTree loader, vendored wheel, RPC actions
+    worker_src = worker_path.read_text(encoding="utf-8")
+    assert re.search(r'PYODIDE_VERSION\s*=\s*"0\.27\.\d+"', worker_src)
+    assert "cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/" in worker_src
+    assert "cssutils-2.11.1-py3-none-any.whl" in worker_src
+    assert "more-itertools" in worker_src
+    assert "py.FS.mkdirTree" in worker_src
+    assert "../py/manifest.json" in worker_src
+    assert "epubslim.web.api" in worker_src
+    for rpc_action in (
+        '"init"',
+        '"inspect"',
+        '"validate"',
+        '"process"',
+        '"build_zip"',
+        '"cleanup"',
+    ):
+        assert rpc_action in worker_src
+
+    # Verify i18n.js 1:1 key parity between en and it
+    i18n_src = i18n_path.read_text(encoding="utf-8")
+    en_keys = _extract_js_locale_keys(i18n_src, "en")
+    it_keys = _extract_js_locale_keys(i18n_src, "it")
+    assert len(en_keys) >= 80
+    assert en_keys == it_keys, (
+        f"i18n key mismatch: only in en={sorted(en_keys - it_keys)}, "
+        f"only in it={sorted(it_keys - en_keys)}"
+    )
+
+    # Verify every getElementById(...) referenced in app.js exists in index.html
+    index_html = index_path.read_text(encoding="utf-8")
+    app_src = app_path.read_text(encoding="utf-8")
+    html_ids = set(re.findall(r'\bid="([^"]+)"', index_html))
+    js_ids = set(re.findall(r'getElementById\("([^"]+)"\)', app_src))
+    assert js_ids, "Expected app.js to bind DOM elements"
+    missing_ids = sorted(js_ids - html_ids)
+    assert not missing_ids, f"app.js references DOM IDs missing in index.html: {missing_ids}"
+
+    # Verify every data-i18n key in index.html and static t("...") key in app.js exists in i18n.js
+    html_i18n_keys = set(re.findall(r'data-i18n="([^"]+)"', index_html))
+    js_i18n_keys = set(re.findall(r'\bt\("([a-z][a-z0-9_]*)"', app_src))
+    missing_i18n = sorted((html_i18n_keys | js_i18n_keys) - en_keys)
+    assert not missing_i18n, f"index.html/app.js references missing i18n keys: {missing_i18n}"
+
+    # Verify no unsafe innerHTML sinks in static/app.js (XSS guard for untrusted EPUB metadata)
+    assert "innerHTML" not in app_src
+
+    # Verify manifest entries match actual built Python files and exclude CLI/tests/batch
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "epubslim/web/api.py" in manifest
+    assert all((dist_dir / "py" / Path(*entry.split("/"))).is_file() for entry in manifest)
+
+    # Sanity check minimal EPUB2 inspect + process on disk via web API
+    ep2 = tmp_path / "m2.epub"
+    ep2_out = tmp_path / "m2_out.epub"
+    ep2.write_bytes(build_minimal_epub2())
+    rep = run_process(
+        str(ep2),
+        str(ep2_out),
+        "m2.epub",
+        {"device": "x4_classic", "preset": "illustrated_novel"},
+    )
+    assert rep["success"] is True
+    assert_valid_epub_zip(ep2_out.read_bytes(), require_stored_media=True)

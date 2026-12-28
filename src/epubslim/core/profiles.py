@@ -1,4 +1,4 @@
-"""Data-driven device profile registry and firmware preset resolver.
+"""Data-driven device profile registry and preset resolver.
 
 Strictly pure Python (zero disk I/O, subprocesses, or UI dependencies).
 """
@@ -14,7 +14,6 @@ from epubslim.core.contracts import (
     DeviceId,
     DeviceProfile,
     DomOptions,
-    FirmwareTarget,
     ImageMode,
     ImageOptions,
     MetadataOptions,
@@ -33,7 +32,6 @@ DEVICE_PROFILES: dict[DeviceId, DeviceProfile] = {
         max_dimension=1024,
         gray_levels=(0, 85, 170, 255),
         default_chapter_max_kb=120,
-        supports_stock_images=False,
     ),
     DeviceId.X4: DeviceProfile(
         id=DeviceId.X4,
@@ -43,7 +41,6 @@ DEVICE_PROFILES: dict[DeviceId, DeviceProfile] = {
         max_dimension=1024,
         gray_levels=(0, 85, 170, 255),
         default_chapter_max_kb=100,
-        supports_stock_images=False,
     ),
     DeviceId.X3: DeviceProfile(
         id=DeviceId.X3,
@@ -53,27 +50,26 @@ DEVICE_PROFILES: dict[DeviceId, DeviceProfile] = {
         max_dimension=1024,
         gray_levels=(0, 85, 170, 255),
         default_chapter_max_kb=100,
-        supports_stock_images=False,
     ),
 }
 
 PRESET_METADATA: dict[PresetId, dict[str, str]] = {
-    PresetId.CROSSPOINT_BALANCED: {
-        "label": "CrossPoint Balanced",
+    PresetId.BALANCED: {
+        "label": "Balanced",
         "description": (
-            "Default all-rounder for CrossPoint firmware: continuous 8-bit grayscale JPEG, "
+            "Default all-rounder for novels and non-fiction: continuous 8-bit grayscale JPEG, "
             "4.3-inch CSS cleanup, font stripping, and typography-safe text repair."
         ),
     },
-    PresetId.STOCK_TEXT_ONLY: {
-        "label": "Stock Text-Only",
+    PresetId.TEXT_ONLY: {
+        "label": "Text-Only",
         "description": (
-            "Optimized for Stock Xteink firmware: strips interior images (retains cover), "
-            "100 KB chapter chunking, full CSS/DOM/table cleanup."
+            "Lightweight text-only mode: strips interior images (retains cover), "
+            "100 KB chapter chunking, and full CSS/DOM/table cleanup."
         ),
     },
-    PresetId.CROSSPOINT_NOVEL: {
-        "label": "CrossPoint Illustrated Novel",
+    PresetId.ILLUSTRATED_NOVEL: {
+        "label": "Illustrated Novel",
         "description": (
             "Auto-selects 2-bit indexed PNG for diagrams/line-art and grayscale JPEG for photos."
         ),
@@ -86,7 +82,7 @@ PRESET_METADATA: dict[PresetId, dict[str, str]] = {
     },
     PresetId.CUSTOM: {
         "label": "Custom",
-        "description": "User-customized processing options starting from CrossPoint Balanced.",
+        "description": "User-customized processing options starting from Balanced.",
     },
 }
 
@@ -118,9 +114,8 @@ def _deep_merge(base: dict[str, Any], overrides: Mapping[str, Any]) -> dict[str,
 
 
 def resolve_processing_options(
-    preset: PresetId | str = PresetId.CROSSPOINT_BALANCED,
+    preset: PresetId | str = PresetId.BALANCED,
     device: DeviceId | str = DeviceId.X4_CLASSIC,
-    firmware: FirmwareTarget | str | None = None,
     overrides: Mapping[str, Any] | None = None,
 ) -> ProcessingOptions:
     """Build validated ProcessingOptions for a preset, device, and optional overrides."""
@@ -134,25 +129,9 @@ def resolve_processing_options(
     except ValueError as exc:
         raise ContractValidationError(f"Unknown device: {device!r}") from exc
 
-    resolved_fw: FirmwareTarget
-    if firmware is None:
-        resolved_fw = (
-            FirmwareTarget.STOCK
-            if preset_id is PresetId.STOCK_TEXT_ONLY
-            else FirmwareTarget.CROSSPOINT
-        )
-    else:
-        try:
-            resolved_fw = (
-                firmware if isinstance(firmware, FirmwareTarget) else FirmwareTarget(firmware)
-            )
-        except ValueError as exc:
-            raise ContractValidationError(f"Unknown firmware: {firmware!r}") from exc
-
-    if preset_id is PresetId.STOCK_TEXT_ONLY:
+    if preset_id is PresetId.TEXT_ONLY:
         base = ProcessingOptions(
             device=device_id,
-            firmware=resolved_fw,
             preset=preset_id,
             images=ImageOptions(mode=ImageMode.STRIP_ALL),
             css=CssOptions(),
@@ -161,10 +140,9 @@ def resolve_processing_options(
             text=TextCleanOptions(),
             metadata=MetadataOptions(),
         )
-    elif preset_id is PresetId.CROSSPOINT_NOVEL:
+    elif preset_id is PresetId.ILLUSTRATED_NOVEL:
         base = ProcessingOptions(
             device=device_id,
-            firmware=resolved_fw,
             preset=preset_id,
             images=ImageOptions(
                 mode=ImageMode.INDEXED_PNG_AUTO,
@@ -181,7 +159,6 @@ def resolve_processing_options(
     elif preset_id is PresetId.LIGHT_NOVEL:
         base = ProcessingOptions(
             device=device_id,
-            firmware=resolved_fw,
             preset=preset_id,
             images=ImageOptions(
                 mode=ImageMode.GRAYSCALE_JPEG,
@@ -195,10 +172,9 @@ def resolve_processing_options(
             metadata=MetadataOptions(),
         )
     else:
-        # CROSSPOINT_BALANCED and CUSTOM share the safe CrossPoint Balanced baseline.
+        # BALANCED and CUSTOM share the safe Balanced baseline.
         base = ProcessingOptions(
             device=device_id,
-            firmware=resolved_fw,
             preset=preset_id,
             images=ImageOptions(
                 mode=ImageMode.GRAYSCALE_JPEG,
@@ -221,7 +197,7 @@ def resolve_processing_options(
 
 
 def list_profiles_payload() -> dict[str, Any]:
-    """Return a JSON-serializable catalog of devices, firmwares, and resolved presets."""
+    """Return a JSON-serializable catalog of devices and resolved presets."""
     presets_payload: list[dict[str, Any]] = []
     for preset_id in PresetId:
         meta = PRESET_METADATA[preset_id]
@@ -231,17 +207,14 @@ def list_profiles_payload() -> dict[str, Any]:
                 "id": preset_id.value,
                 "label": meta["label"],
                 "description": meta["description"],
-                "default_firmware": resolved.firmware.value,
                 "options": resolved.to_dict(),
             }
         )
 
     return {
         "default_device": DeviceId.X4_CLASSIC.value,
-        "default_firmware": FirmwareTarget.CROSSPOINT.value,
-        "default_preset": PresetId.CROSSPOINT_BALANCED.value,
+        "default_preset": PresetId.BALANCED.value,
         "devices": [DEVICE_PROFILES[device_id].to_dict() for device_id in DeviceId],
-        "firmwares": [fw.value for fw in FirmwareTarget],
         "presets": presets_payload,
     }
 

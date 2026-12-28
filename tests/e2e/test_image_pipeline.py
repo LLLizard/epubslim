@@ -240,12 +240,12 @@ def test_pipeline_image_modes_fastpath_svg_unwrap_and_orphans(tmp_path: Path) ->
         assert ch3_imgs[0].get("src") == "../images/svg_wrapped.jpg"
         assert ch3_imgs[0].get("alt") == "Chapter Three Diagram"
 
-    # 2. indexed_png_auto (crosspoint_novel preset): diagrams stay indexed PNG, photos become JPEG.
+    # 2. indexed_png_auto (illustrated_novel preset): diagrams stay indexed PNG, photos become JPEG.
     out_auto = tmp_path / "auto.epub"
     rep_auto = process_epub(
         src,
         out_auto,
-        resolve_processing_options(PresetId.CROSSPOINT_NOVEL, DeviceId.X4_CLASSIC),
+        resolve_processing_options(PresetId.ILLUSTRATED_NOVEL, DeviceId.X4_CLASSIC),
     )
     assert rep_auto.success is True
     assert_valid_epub_zip(out_auto.read_bytes(), require_stored_media=True)
@@ -316,7 +316,7 @@ def test_pipeline_strip_all_retains_cover_and_generates_missing_cover_epub2_epub
     rep_stock = process_epub(
         src,
         out_stock,
-        resolve_processing_options(PresetId.STOCK_TEXT_ONLY, DeviceId.X4_CLASSIC),
+        resolve_processing_options(PresetId.TEXT_ONLY, DeviceId.X4_CLASSIC),
     )
     assert rep_stock.success is True
     assert rep_stock.stats.images_stripped == 5

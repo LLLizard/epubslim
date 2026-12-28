@@ -297,9 +297,15 @@ for forbidden in ("epubslim.cli", "epubslim.engine.batch", "multiprocessing"):
 profiles = api.list_profiles()
 assert len(profiles["devices"]) == 3
 assert len(profiles["presets"]) == 5
+assert "firmwares" not in profiles
+assert profiles["default_preset"] == "balanced"
 
-valid = api.validate_options({{"device": "x4_classic", "preset": "crosspoint_balanced"}})
+valid = api.validate_options({{"device": "x4_classic", "preset": "balanced"}})
 assert valid["valid"] is True
+
+invalid_fw = api.validate_options({{"device": "x4_classic", "firmware": "stock"}})
+assert invalid_fw["valid"] is False
+assert invalid_fw["error_code"] == "INVALID_OPTIONS"
 
 invalid = api.validate_options(
     {{"metadata": {{"filename_format": "custom", "filename_template": ""}}}}
@@ -319,7 +325,7 @@ report = api.run_process(
     {str(sample_in)!r},
     {str(sample_out)!r},
     "sample.kepub.epub",
-    {{"device": "x4_classic", "preset": "crosspoint_balanced"}},
+    {{"device": "x4_classic", "preset": "balanced"}},
     progress_callback=events.append,
 )
 assert report["success"] is True

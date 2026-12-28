@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install package and dev dependencies
+        run: python -m pip install -e ".[dev]"
+
+      - name: Run full verification suite
+        run: python scripts/verify.py --full --agent
+
+      - name: Build and verify static dist/ bundle
+        shell: python
+        run: |
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          subprocess.run([sys.executable, "scripts/build_web.py"], check=True)
+
+          dist = Path("dist")
+          required_files = [
+              dist / "index.html",
+              dist / "_headers",
+              dist / ".nojekyll",
+              dist / "py" / "manifest.json",
+              dist / "static" / "app.js",
+              dist / "static" / "worker.js",
+              dist / "static" / "i18n.js",
+              dist / "static" / "style.css",
+          ]
+          for path in required_files:
+              assert path.is_file(), f"Missing static bundle artifact: {path}"
+
+          wheels = list((dist / "static" / "wheels").glob("cssutils-*.whl"))
+          assert wheels, "Missing vendored cssutils wheel in dist/static/wheels/"
+
+          manifest = json.loads((dist / "py" / "manifest.json").read_text(encoding="utf-8"))
+          assert isinstance(manifest, list) and manifest == sorted(manifest), (
+              "dist/py/manifest.json must be a sorted list"
+          )
+          assert "epubslim/web/api.py" in manifest, "Missing epubslim/web/api.py in manifest"
+
+          forbidden = (
+              "cli/",
+              "tests/",
+              "testkit/",
+              "__main__.py",
+              "engine/batch.py",
+              "__pycache__",
+          )
+          for entry in manifest:
+              assert isinstance(entry, str), f"Non-string manifest entry: {entry!r}"
+              assert "\\" not in entry, f"Non-POSIX path in manifest: {entry}"
+              assert not any(token in entry for token in forbidden), (
+                  f"Forbidden module in static bundle: {entry}"
+              )
+              assert (dist / "py" / Path(*entry.split("/"))).is_file(), (
+                  f"Missing file referenced by manifest: {entry}"
+              )
+
+          print(
+              f"Verified dist/ static bundle ({len(manifest)} Python modules, "
+              f"{len(wheels)} wheel(s))."
+          )
+
+      - name: Upload static dist/ bundle artifact
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: epubslim-web-dist
+          path: dist/
+          include-hidden-files: true
+          retention-days: 7
+
+  security:
+    name: Security (${{ matrix.os }}, py3.12)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install package and dev dependencies
+        run: python -m pip install -e ".[dev]"
+
+      - name: Run security and boundary audit
+        run: python scripts/verify.py --security --agent

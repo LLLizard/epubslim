@@ -131,7 +131,7 @@ def test_e2e_oversized_chapter_split_preserves_links_and_toc(tmp_path: Path) -> 
     out_epub = tmp_path / "oversized_out.epub"
     events: list[ProgressEvent] = []
     opts = resolve_processing_options(
-        preset=PresetId.CROSSPOINT_BALANCED,
+        preset=PresetId.BALANCED,
         device=DeviceId.X4,
         overrides={"structure": {"chapter_max_kb": 40}},
     )

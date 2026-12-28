@@ -9,7 +9,6 @@ import pytest
 from epubslim.core.contracts import (
     ContractValidationError,
     DeviceId,
-    FirmwareTarget,
     ImageMode,
     PresetId,
     ProcessingOptions,
@@ -44,8 +43,7 @@ def test_device_registry_dimensions_and_thresholds() -> None:
 
 @pytest.mark.unit
 def test_preset_matrix_matches_spec() -> None:
-    balanced_x4c = resolve_processing_options(PresetId.CROSSPOINT_BALANCED, DeviceId.X4_CLASSIC)
-    assert balanced_x4c.firmware is FirmwareTarget.CROSSPOINT
+    balanced_x4c = resolve_processing_options(PresetId.BALANCED, DeviceId.X4_CLASSIC)
     assert balanced_x4c.images.mode is ImageMode.GRAYSCALE_JPEG
     assert balanced_x4c.images.jpeg_quality == 80
     assert balanced_x4c.images.contrast_factor == 1.25
@@ -55,25 +53,22 @@ def test_preset_matrix_matches_spec() -> None:
     assert balanced_x4c.text.normalize_quotes is False
     assert balanced_x4c.text.fix_punctuation is False
 
-    balanced_x4 = resolve_processing_options(PresetId.CROSSPOINT_BALANCED, DeviceId.X4)
+    balanced_x4 = resolve_processing_options(PresetId.BALANCED, DeviceId.X4)
     assert effective_chapter_max_kb(balanced_x4) == 100
 
-    stock = resolve_processing_options(PresetId.STOCK_TEXT_ONLY, DeviceId.X4_CLASSIC)
-    assert stock.firmware is FirmwareTarget.STOCK
-    assert stock.images.mode is ImageMode.STRIP_ALL
-    assert stock.structure.chapter_max_kb == 100
-    assert effective_chapter_max_kb(stock) == 100
-    assert stock.dom.linearize_tables is True
+    text_only = resolve_processing_options(PresetId.TEXT_ONLY, DeviceId.X4_CLASSIC)
+    assert text_only.images.mode is ImageMode.STRIP_ALL
+    assert text_only.structure.chapter_max_kb == 100
+    assert effective_chapter_max_kb(text_only) == 100
+    assert text_only.dom.linearize_tables is True
 
-    novel = resolve_processing_options(PresetId.CROSSPOINT_NOVEL, DeviceId.X4_CLASSIC)
-    assert novel.firmware is FirmwareTarget.CROSSPOINT
+    novel = resolve_processing_options(PresetId.ILLUSTRATED_NOVEL, DeviceId.X4_CLASSIC)
     assert novel.images.mode is ImageMode.INDEXED_PNG_AUTO
     assert novel.images.jpeg_quality == 82
     assert novel.images.contrast_factor == 1.2
     assert effective_chapter_max_kb(novel) == 120
 
     ln = resolve_processing_options(PresetId.LIGHT_NOVEL, DeviceId.X4_CLASSIC)
-    assert ln.firmware is FirmwareTarget.CROSSPOINT
     assert ln.images.mode is ImageMode.GRAYSCALE_JPEG
     assert ln.images.light_novel_mode is True
     assert ln.dom.linearize_tables is False
@@ -106,12 +101,13 @@ def test_list_profiles_payload_is_json_serializable() -> None:
     decoded = json.loads(encoded)
 
     assert decoded["default_device"] == "x4_classic"
-    assert decoded["default_firmware"] == "crosspoint"
-    assert decoded["default_preset"] == "crosspoint_balanced"
+    assert decoded["default_preset"] == "balanced"
+    assert "firmwares" not in decoded
+    assert "default_firmware" not in decoded
     assert {d["id"] for d in decoded["devices"]} == {d.value for d in DeviceId}
-    assert set(decoded["firmwares"]) == {fw.value for fw in FirmwareTarget}
     assert {p["id"] for p in decoded["presets"]} == {p.value for p in PresetId}
 
     for preset_entry in decoded["presets"]:
+        assert "default_firmware" not in preset_entry
         rehydrated = ProcessingOptions.from_dict(preset_entry["options"])
         assert rehydrated.preset.value == preset_entry["id"]

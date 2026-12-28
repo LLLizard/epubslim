@@ -30,19 +30,12 @@ class DeviceId(StrEnum):
     X3 = "x3"
 
 
-class FirmwareTarget(StrEnum):
-    """Supported reader firmware targets."""
-
-    CROSSPOINT = "crosspoint"
-    STOCK = "stock"
-
-
 class PresetId(StrEnum):
     """Supported optimization presets."""
 
-    CROSSPOINT_BALANCED = "crosspoint_balanced"
-    STOCK_TEXT_ONLY = "stock_text_only"
-    CROSSPOINT_NOVEL = "crosspoint_novel"
+    BALANCED = "balanced"
+    TEXT_ONLY = "text_only"
+    ILLUSTRATED_NOVEL = "illustrated_novel"
     LIGHT_NOVEL = "light_novel"
     CUSTOM = "custom"
 
@@ -211,7 +204,6 @@ class DeviceProfile:
     max_dimension: int = 1024
     gray_levels: tuple[int, ...] = (0, 85, 170, 255)
     default_chapter_max_kb: int = 120
-    supports_stock_images: bool = False
 
     def __post_init__(self) -> None:
         _parse_enum(self.id, DeviceId, "id")
@@ -221,7 +213,6 @@ class DeviceProfile:
         _parse_int(self.height, "height", min_value=1)
         _parse_int(self.max_dimension, "max_dimension", min_value=1)
         _parse_int(self.default_chapter_max_kb, "default_chapter_max_kb", min_value=10)
-        _parse_bool(self.supports_stock_images, "supports_stock_images")
         if not isinstance(self.gray_levels, tuple) or not self.gray_levels:
             raise ContractValidationError("gray_levels must be a non-empty tuple of ints")
         for level in self.gray_levels:
@@ -236,7 +227,6 @@ class DeviceProfile:
             "max_dimension": self.max_dimension,
             "gray_levels": list(self.gray_levels),
             "default_chapter_max_kb": self.default_chapter_max_kb,
-            "supports_stock_images": self.supports_stock_images,
         }
 
     @classmethod
@@ -251,7 +241,6 @@ class DeviceProfile:
                 "max_dimension",
                 "gray_levels",
                 "default_chapter_max_kb",
-                "supports_stock_images",
             }
         )
         required = frozenset({"id", "label", "width", "height"})
@@ -271,9 +260,6 @@ class DeviceProfile:
             gray_levels=levels,
             default_chapter_max_kb=_parse_int(
                 obj.get("default_chapter_max_kb", 120), "default_chapter_max_kb", min_value=10
-            ),
-            supports_stock_images=_parse_bool(
-                obj.get("supports_stock_images", False), "supports_stock_images"
             ),
         )
 
@@ -684,8 +670,7 @@ class ProcessingOptions:
     """Top-level processing configuration passed to the engine pipeline."""
 
     device: DeviceId = DeviceId.X4_CLASSIC
-    firmware: FirmwareTarget = FirmwareTarget.CROSSPOINT
-    preset: PresetId = PresetId.CROSSPOINT_BALANCED
+    preset: PresetId = PresetId.BALANCED
     images: ImageOptions = field(default_factory=ImageOptions)
     css: CssOptions = field(default_factory=CssOptions)
     dom: DomOptions = field(default_factory=DomOptions)
@@ -696,7 +681,6 @@ class ProcessingOptions:
 
     def __post_init__(self) -> None:
         self.device = _parse_enum(self.device, DeviceId, "device")
-        self.firmware = _parse_enum(self.firmware, FirmwareTarget, "firmware")
         self.preset = _parse_enum(self.preset, PresetId, "preset")
         if not isinstance(self.images, ImageOptions):
             raise ContractValidationError("images must be an ImageOptions instance")
@@ -715,7 +699,6 @@ class ProcessingOptions:
     def to_dict(self) -> dict[str, Any]:
         return {
             "device": self.device.value,
-            "firmware": self.firmware.value,
             "preset": self.preset.value,
             "images": self.images.to_dict(),
             "css": self.css.to_dict(),
@@ -734,9 +717,6 @@ class ProcessingOptions:
         _check_keys(obj, allowed, "ProcessingOptions")
         return cls(
             device=_parse_enum(obj.get("device", defaults.device), DeviceId, "device"),
-            firmware=_parse_enum(
-                obj.get("firmware", defaults.firmware), FirmwareTarget, "firmware"
-            ),
             preset=_parse_enum(obj.get("preset", defaults.preset), PresetId, "preset"),
             images=(ImageOptions.from_dict(obj["images"]) if "images" in obj else ImageOptions()),
             css=CssOptions.from_dict(obj["css"]) if "css" in obj else CssOptions(),
@@ -1432,7 +1412,6 @@ __all__ = [
     "DeviceProfile",
     "DomOptions",
     "ErrorCode",
-    "FirmwareTarget",
     "ImageMode",
     "ImageOptions",
     "InspectionResult",

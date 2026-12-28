@@ -3,19 +3,529 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="epubslim — 100% client-side EPUB optimizer for pocket e-ink readers (Xteink X4 Classic, X4, X3)."
+    />
     <title>epubslim — Local EPUB Optimizer</title>
     <link rel="stylesheet" href="./static/style.css" />
   </head>
   <body>
-    <main class="shell">
-      <header class="hero">
-        <h1>epubslim</h1>
-        <p>100% local EPUB optimizer for pocket e-ink readers (Pyodide Web UI — scheduled in S4-02).</p>
-      </header>
-      <section class="status-card" aria-live="polite">
-        <p id="status-text">Web UI stub ready.</p>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <h1>epubslim</h1>
+          <p class="tagline" data-i18n="app_tagline">
+            100% local EPUB optimizer for pocket e-ink readers
+          </p>
+        </div>
+
+        <div class="topbar-meta">
+          <span class="pill pill-privacy" data-i18n="privacy_badge">
+            100% Local · Zero Uploads
+          </span>
+
+          <div class="runtime-pill" id="runtime-pill" data-state="loading" aria-live="polite">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="runtime-status-text" data-i18n="status_boot_pyodide">
+              Loading Python runtime (Pyodide)…
+            </span>
+          </div>
+
+          <div class="lang-switch" role="group" aria-label="Language">
+            <button type="button" class="lang-btn is-active" id="lang-en" data-lang="en">EN</button>
+            <button type="button" class="lang-btn" id="lang-it" data-lang="it">IT</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <!-- Left Column: Device, Preset & Advanced Controls -->
+      <section class="panel config-panel" aria-labelledby="config-heading">
+        <h2 id="config-heading" class="panel-title" data-i18n="section_config">
+          Optimization Setup
+        </h2>
+
+        <!-- Device Selector -->
+        <div class="control-block">
+          <h3 class="block-label" data-i18n="section_device">Target E-Ink Device</h3>
+          <div id="device-selector" class="card-grid device-grid" role="radiogroup"></div>
+        </div>
+
+        <!-- Preset Selector -->
+        <div class="control-block">
+          <div class="block-label-row">
+            <h3 class="block-label" data-i18n="section_preset">Preset</h3>
+            <button
+              type="button"
+              id="btn-reset-preset"
+              class="link-btn"
+              data-i18n="btn_reset_preset"
+            >
+              Reset to preset defaults
+            </button>
+          </div>
+          <div id="preset-selector" class="preset-grid" role="radiogroup"></div>
+          <p id="preset-description" class="hint-text"></p>
+        </div>
+
+        <!-- Validation Banner -->
+        <div id="options-validation-banner" class="alert alert-error" role="alert" hidden></div>
+
+        <!-- Advanced Controls Accordion -->
+        <details id="advanced-panel" class="advanced-panel">
+          <summary class="advanced-summary" data-i18n="advanced_summary">
+            Advanced Controls (all v1 options)
+          </summary>
+
+          <div class="advanced-body">
+            <!-- Group 1: Images -->
+            <fieldset class="opt-group">
+              <legend data-i18n="group_images">Images &amp; Covers</legend>
+
+              <label class="field">
+                <span data-i18n="opt_image_mode">Image Mode</span>
+                <select id="opt-images-mode">
+                  <option value="grayscale_jpeg" data-i18n="img_mode_grayscale_jpeg">
+                    8-bit Grayscale JPEG (default)
+                  </option>
+                  <option value="indexed_png_auto" data-i18n="img_mode_indexed_png_auto">
+                    Auto Indexed 2-bit PNG / Grayscale JPEG
+                  </option>
+                  <option value="dithered_4level" data-i18n="img_mode_dithered_4level">
+                    Lossless 4-level Dithered PNG
+                  </option>
+                  <option value="color_jpeg" data-i18n="img_mode_color_jpeg">
+                    Color Baseline JPEG
+                  </option>
+                  <option value="strip_all" data-i18n="img_mode_strip_all">
+                    Strip All Images (keep cover)
+                  </option>
+                </select>
+              </label>
+
+              <label class="field range-field">
+                <span class="field-row">
+                  <span data-i18n="opt_jpeg_quality">JPEG Quality</span>
+                  <output id="val-jpeg-quality" for="opt-images-jpeg-quality">80</output>
+                </span>
+                <input
+                  type="range"
+                  id="opt-images-jpeg-quality"
+                  min="40"
+                  max="95"
+                  step="1"
+                  value="80"
+                />
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-images-contrast-boost" checked />
+                <span data-i18n="opt_contrast_boost">Boost contrast for e-ink</span>
+              </label>
+
+              <label class="field range-field">
+                <span class="field-row">
+                  <span data-i18n="opt_contrast_factor">Contrast Factor</span>
+                  <output id="val-contrast-factor" for="opt-images-contrast-factor">1.25</output>
+                </span>
+                <input
+                  type="range"
+                  id="opt-images-contrast-factor"
+                  min="1.0"
+                  max="2.5"
+                  step="0.05"
+                  value="1.25"
+                />
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-images-skip-small" checked />
+                <span data-i18n="opt_skip_small_jpeg">Keep small baseline JPEGs untouched</span>
+              </label>
+
+              <label class="field inline-number">
+                <span data-i18n="opt_small_jpeg_kb">Small JPEG Threshold (KB)</span>
+                <input type="number" id="opt-images-small-kb" min="0" max="500" value="40" />
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-images-unwrap-svg" checked />
+                <span data-i18n="opt_unwrap_svg">Unwrap inline SVG image wrappers</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-images-remove-orphans" checked />
+                <span data-i18n="opt_remove_orphans">Remove unreferenced orphan images</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-images-ln-mode" />
+                <span data-i18n="opt_ln_mode">Split Light Novel double-page spreads</span>
+              </label>
+
+              <label class="check-field check-indent">
+                <input type="checkbox" id="opt-images-ln-rotate-left" checked />
+                <span data-i18n="opt_ln_rotate_left">Rotate landscape spreads counter-clockwise</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-images-generate-cover" checked />
+                <span data-i18n="opt_generate_cover">Generate cover if missing</span>
+              </label>
+            </fieldset>
+
+            <!-- Group 2: CSS & Fonts -->
+            <fieldset class="opt-group">
+              <legend data-i18n="group_css">CSS &amp; Fonts (4.3" E-Ink)</legend>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-css-remove-fonts" checked />
+                <span data-i18n="opt_remove_fonts">Remove embedded fonts &amp; @font-face</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-css-strip-font-families" checked />
+                <span data-i18n="opt_strip_font_families">Strip dangling font-family declarations</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-css-sanitize" checked />
+                <span data-i18n="opt_sanitize_css">Sanitize CSS for 4.3" small screens</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-css-remove-unused" checked />
+                <span data-i18n="opt_remove_unused_css">Prune unused CSS selectors</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-css-strip-colors" checked />
+                <span data-i18n="opt_strip_colors">Strip text &amp; background colors</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-css-normalize-align" checked />
+                <span data-i18n="opt_normalize_alignment">Normalize text alignment</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-css-remove-layout-hacks" checked />
+                <span data-i18n="opt_remove_layout_hacks">
+                  Remove floats, fixed widths &amp; layout hacks
+                </span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-css-strip-inline" checked />
+                <span data-i18n="opt_strip_inline_styles">Strip inline style attributes</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-css-prune-empty" checked />
+                <span data-i18n="opt_prune_empty_css">Remove empty stylesheets</span>
+              </label>
+            </fieldset>
+
+            <!-- Group 3: DOM, Tables & Footnotes -->
+            <fieldset class="opt-group">
+              <legend data-i18n="group_dom">DOM, Tables &amp; Footnotes</legend>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-dom-repair-xhtml" checked />
+                <span data-i18n="opt_repair_xhtml">
+                  Repair malformed HTML to strict UTF-8 XHTML
+                </span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-dom-strip-attrs" checked />
+                <span data-i18n="opt_strip_attrs">
+                  Strip unnecessary attributes (keeps dir/lang/ruby)
+                </span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-dom-unwrap-spans" checked />
+                <span data-i18n="opt_unwrap_spans">Unwrap redundant nested &lt;span&gt; / &lt;div&gt;</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-dom-clean-kepub" checked />
+                <span data-i18n="opt_clean_kepub">Clean Kobo .kepub.epub koboSpan wrappers</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-dom-strip-comments" checked />
+                <span data-i18n="opt_strip_comments">Strip HTML comments</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-dom-minify" checked />
+                <span data-i18n="opt_minify_xhtml">Compact XHTML serialization</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-dom-strip-scripts" checked />
+                <span data-i18n="opt_strip_scripts_media">Remove scripts, audio, video &amp; SMIL</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-dom-strip-xpgt" checked />
+                <span data-i18n="opt_strip_xpgt">Remove Adobe XPGT page templates</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-dom-linearize-tables" checked />
+                <span data-i18n="opt_linearize_tables">Linearize wide multi-column tables</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-dom-normalize-footnotes" checked />
+                <span data-i18n="opt_normalize_footnotes">Normalize footnote anchors for e-ink</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-dom-page-breaks" />
+                <span data-i18n="opt_chapter_page_breaks">
+                  Insert page breaks before headings (opt-in)
+                </span>
+              </label>
+            </fieldset>
+
+            <!-- Group 4: Structure & TOC -->
+            <fieldset class="opt-group">
+              <legend data-i18n="group_structure">Structure, Chapters &amp; TOC</legend>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-struct-split-chapters" checked />
+                <span data-i18n="opt_split_chapters">Split oversized XHTML chapters</span>
+              </label>
+
+              <label class="field inline-number">
+                <span data-i18n="opt_chapter_max_kb">Max Chapter Size (KB)</span>
+                <input
+                  type="number"
+                  id="opt-struct-chapter-max-kb"
+                  min="10"
+                  max="2048"
+                  placeholder="120"
+                />
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-struct-repair-toc" checked />
+                <span data-i18n="opt_repair_toc">Repair broken TOC links</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-struct-sync-toc" checked />
+                <span data-i18n="opt_sync_toc">Sync EPUB 2 (toc.ncx) &amp; EPUB 3 (nav.xhtml)</span>
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-struct-normalize-lang" checked />
+                <span data-i18n="opt_normalize_lang">Normalize dc:language &amp; xml:lang (BCP-47)</span>
+              </label>
+
+              <label class="field">
+                <span data-i18n="opt_default_lang">Fallback Language (BCP-47)</span>
+                <input
+                  type="text"
+                  id="opt-struct-default-lang"
+                  maxlength="20"
+                  placeholder="e.g. en, it, ja"
+                />
+              </label>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-struct-zip-stored" checked />
+                <span data-i18n="opt_zip_stored_media">
+                  Store pre-compressed images uncompressed (MCU fast)
+                </span>
+              </label>
+            </fieldset>
+
+            <!-- Group 5: Text Cleanup -->
+            <fieldset class="opt-group">
+              <legend data-i18n="group_text">Text Cleanup (Multilingual-Safe)</legend>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-text-enabled" checked />
+                <span data-i18n="opt_text_enabled">Enable multilingual-safe text cleanup</span>
+              </label>
+
+              <div id="text-suboptions" class="suboptions">
+                <label class="check-field">
+                  <input type="checkbox" id="opt-text-fix-encoding" checked />
+                  <span data-i18n="opt_fix_encoding">
+                    Repair European mojibake (CJK/Cyrillic/RTL safe)
+                  </span>
+                </label>
+
+                <label class="check-field">
+                  <input type="checkbox" id="opt-text-fix-whitespace" checked />
+                  <span data-i18n="opt_fix_whitespace">
+                    Normalize whitespace &amp; control characters
+                  </span>
+                </label>
+
+                <label class="check-field">
+                  <input type="checkbox" id="opt-text-fix-ligatures" checked />
+                  <span data-i18n="opt_fix_ligatures">Fix OCR ligatures (ﬁ, ﬂ, ﬃ…)</span>
+                </label>
+
+                <label class="check-field">
+                  <input type="checkbox" id="opt-text-normalize-unicode" checked />
+                  <span data-i18n="opt_normalize_unicode">Normalize Unicode to NFC</span>
+                </label>
+
+                <div class="opt-in-box">
+                  <p class="opt-in-note" data-i18n="opt_typography_warning">
+                    Opt-in typography transforms (OFF by default to preserve original language
+                    style):
+                  </p>
+                  <label class="check-field">
+                    <input type="checkbox" id="opt-text-normalize-quotes" />
+                    <span data-i18n="opt_normalize_quotes">Normalize quotation marks (opt-in)</span>
+                  </label>
+
+                  <label class="check-field">
+                    <input type="checkbox" id="opt-text-fix-punctuation" />
+                    <span data-i18n="opt_fix_punctuation">
+                      Normalize punctuation spacing (opt-in)
+                    </span>
+                  </label>
+                </div>
+              </div>
+            </fieldset>
+
+            <!-- Group 6: Metadata & Filenames -->
+            <fieldset class="opt-group">
+              <legend data-i18n="group_metadata">Metadata &amp; Output Filename</legend>
+
+              <label class="check-field">
+                <input type="checkbox" id="opt-meta-clean-store" checked />
+                <span data-i18n="opt_clean_store_meta">Strip store &amp; Calibre junk metadata</span>
+              </label>
+
+              <label class="field">
+                <span data-i18n="opt_filename_format">Output Filename Format</span>
+                <select id="opt-meta-filename-format">
+                  <option value="author-title" data-i18n="fmt_author_title">Author - Title</option>
+                  <option value="title-author" data-i18n="fmt_title_author">Title - Author</option>
+                  <option value="title" data-i18n="fmt_title">Title only</option>
+                  <option value="original" data-i18n="fmt_original">Original filename</option>
+                  <option value="custom" data-i18n="fmt_custom">Custom template…</option>
+                </select>
+              </label>
+
+              <div id="custom-template-block" class="custom-template-block" hidden>
+                <label class="field">
+                  <span data-i18n="opt_filename_template">Custom Template</span>
+                  <input
+                    type="text"
+                    id="opt-meta-filename-template"
+                    maxlength="200"
+                    placeholder="{series} #{series_index} - {title}"
+                  />
+                </label>
+                <div class="chip-row" aria-label="Template placeholders">
+                  <span class="chip-hint" data-i18n="opt_template_hint">
+                    Click a placeholder to insert:
+                  </span>
+                  <button type="button" class="chip-btn" data-placeholder="{author}">{author}</button>
+                  <button type="button" class="chip-btn" data-placeholder="{title}">{title}</button>
+                  <button type="button" class="chip-btn" data-placeholder="{series}">{series}</button>
+                  <button type="button" class="chip-btn" data-placeholder="{series_index}">
+                    {series_index}
+                  </button>
+                  <button type="button" class="chip-btn" data-placeholder="{year}">{year}</button>
+                  <button type="button" class="chip-btn" data-placeholder="{language}">
+                    {language}
+                  </button>
+                  <button type="button" class="chip-btn" data-placeholder="{original}">
+                    {original}
+                  </button>
+                </div>
+              </div>
+            </fieldset>
+          </div>
+        </details>
+      </section>
+
+      <!-- Right Column: Dropzone, Queue, Inspection Cards & Reports -->
+      <section class="panel queue-panel" aria-labelledby="books-heading">
+        <h2 id="books-heading" class="panel-title" data-i18n="section_books">Books Queue</h2>
+
+        <div
+          id="dropzone"
+          class="dropzone"
+          tabindex="0"
+          role="button"
+          aria-controls="file-input"
+        >
+          <input
+            type="file"
+            id="file-input"
+            accept=".epub,application/epub+zip"
+            multiple
+            hidden
+          />
+          <p class="dropzone-title" data-i18n="dropzone_title">
+            Drop .epub or .kepub.epub files here
+          </p>
+          <p class="dropzone-subtitle" data-i18n="dropzone_subtitle">
+            or click to browse · Max 100 MB per file · Processed locally in RAM
+          </p>
+          <button type="button" id="btn-browse" class="btn btn-secondary" data-i18n="btn_browse">
+            Choose EPUB Files
+          </button>
+        </div>
+
+        <div id="upload-alerts" class="alerts-stack" aria-live="polite"></div>
+
+        <div id="batch-bar" class="batch-bar" hidden>
+          <span id="queue-summary" class="queue-summary"></span>
+          <div class="batch-actions">
+            <button type="button" id="btn-optimize-all" class="btn btn-primary" disabled>
+              Optimize All
+            </button>
+            <button
+              type="button"
+              id="btn-download-zip"
+              class="btn btn-secondary"
+              data-i18n="btn_download_zip"
+              hidden
+            >
+              Download All (.zip)
+            </button>
+            <button
+              type="button"
+              id="btn-clear-all"
+              class="btn btn-ghost"
+              data-i18n="btn_clear_all"
+            >
+              Clear All
+            </button>
+          </div>
+        </div>
+
+        <p id="queue-empty" class="empty-state" data-i18n="queue_empty">
+          No books added yet. Drop one or more EPUBs to inspect and optimize.
+        </p>
+
+        <div id="books-list" class="books-list"></div>
       </section>
     </main>
+
+    <footer class="footer">
+      <p data-i18n="footer_note">
+        epubslim · MIT License · Pure client-side WebAssembly (Pyodide)
+      </p>
+    </footer>
+
     <script type="module" src="./static/app.js"></script>
   </body>
 </html>

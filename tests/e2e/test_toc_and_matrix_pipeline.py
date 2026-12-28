@@ -326,9 +326,9 @@ def test_e2e_canonical_12_step_progress_and_cancellation_cleanup(tmp_path: Path)
 @pytest.mark.parametrize(
     ("preset", "device"),
     [
-        (PresetId.CROSSPOINT_BALANCED, DeviceId.X4_CLASSIC),
-        (PresetId.STOCK_TEXT_ONLY, DeviceId.X4_CLASSIC),
-        (PresetId.CROSSPOINT_NOVEL, DeviceId.X4),
+        (PresetId.BALANCED, DeviceId.X4_CLASSIC),
+        (PresetId.TEXT_ONLY, DeviceId.X4_CLASSIC),
+        (PresetId.ILLUSTRATED_NOVEL, DeviceId.X4),
         (PresetId.LIGHT_NOVEL, DeviceId.X3),
     ],
 )

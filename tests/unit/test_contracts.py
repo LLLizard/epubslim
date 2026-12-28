@@ -22,7 +22,6 @@ from epubslim.core.contracts import (
     DeviceProfile,
     DomOptions,
     ErrorCode,
-    FirmwareTarget,
     ImageMode,
     ImageOptions,
     InspectionResult,
@@ -55,13 +54,11 @@ def test_all_contracts_json_roundtrip() -> None:
         max_dimension=1024,
         gray_levels=(0, 85, 170, 255),
         default_chapter_max_kb=120,
-        supports_stock_images=False,
     )
     assert DeviceProfile.from_dict(_json_roundtrip(profile.to_dict())) == profile
 
     options = ProcessingOptions(
         device=DeviceId.X3,
-        firmware=FirmwareTarget.STOCK,
         preset=PresetId.CUSTOM,
         images=ImageOptions(
             mode=ImageMode.INDEXED_PNG_AUTO,
@@ -200,8 +197,7 @@ def test_all_contracts_json_roundtrip() -> None:
 def test_safe_defaults_match_spec() -> None:
     opts = ProcessingOptions()
     assert opts.device is DeviceId.X4_CLASSIC
-    assert opts.firmware is FirmwareTarget.CROSSPOINT
-    assert opts.preset is PresetId.CROSSPOINT_BALANCED
+    assert opts.preset is PresetId.BALANCED
     assert opts.images.mode is ImageMode.GRAYSCALE_JPEG
     assert opts.images.contrast_factor == 1.25
     assert opts.images.jpeg_quality == 80
@@ -224,6 +220,20 @@ def test_safe_defaults_match_spec() -> None:
 def test_strict_validation_rejects_unknown_fields_and_invalid_ranges() -> None:
     with pytest.raises(ContractValidationError, match="unknown field"):
         ProcessingOptions.from_dict({"unknown_flag": True})
+
+    with pytest.raises(ContractValidationError, match="unknown field"):
+        ProcessingOptions.from_dict({"firmware": "crosspoint"})
+
+    with pytest.raises(ContractValidationError, match="unknown field"):
+        DeviceProfile.from_dict(
+            {
+                "id": "x4_classic",
+                "label": "Xteink X4 Classic",
+                "width": 480,
+                "height": 800,
+                "supports_stock_images": False,
+            }
+        )
 
     with pytest.raises(ContractValidationError, match="unknown field"):
         ImageOptions.from_dict({"dither": True})
