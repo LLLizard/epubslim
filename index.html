@@ -41,33 +41,35 @@
     </header>
 
     <main class="workspace">
-      <!-- Left Column: Device, Preset & Advanced Controls -->
+      <!-- Top Band: Device, Preset & Advanced Controls -->
       <section class="panel config-panel" aria-labelledby="config-heading">
         <h2 id="config-heading" class="panel-title" data-i18n="section_config">
           Optimization Setup
         </h2>
 
-        <!-- Device Selector -->
-        <div class="control-block">
-          <h3 class="block-label" data-i18n="section_device">Target E-Ink Device</h3>
-          <div id="device-selector" class="card-grid device-grid" role="radiogroup"></div>
-        </div>
-
-        <!-- Preset Selector -->
-        <div class="control-block">
-          <div class="block-label-row">
-            <h3 class="block-label" data-i18n="section_preset">Preset</h3>
-            <button
-              type="button"
-              id="btn-reset-preset"
-              class="link-btn"
-              data-i18n="btn_reset_preset"
-            >
-              Reset to preset defaults
-            </button>
+        <div class="setup-top-grid">
+          <!-- Device Selector -->
+          <div class="control-block">
+            <h3 class="block-label" data-i18n="section_device">Target E-Ink Device</h3>
+            <div id="device-selector" class="card-grid device-grid" role="radiogroup"></div>
           </div>
-          <div id="preset-selector" class="preset-grid" role="radiogroup"></div>
-          <p id="preset-description" class="hint-text"></p>
+
+          <!-- Preset Selector -->
+          <div class="control-block">
+            <div class="block-label-row">
+              <h3 class="block-label" data-i18n="section_preset">Preset</h3>
+              <button
+                type="button"
+                id="btn-reset-preset"
+                class="link-btn"
+                data-i18n="btn_reset_preset"
+              >
+                Reset to preset defaults
+              </button>
+            </div>
+            <div id="preset-selector" class="preset-grid" role="radiogroup"></div>
+            <p id="preset-description" class="hint-text"></p>
+          </div>
         </div>
 
         <!-- Validation Banner -->
@@ -455,9 +457,38 @@
         </details>
       </section>
 
-      <!-- Right Column: Dropzone, Queue, Inspection Cards & Reports -->
+      <!-- Full-Width Queue: Dropzone, Queue, Inspection Cards & Reports -->
       <section class="panel queue-panel" aria-labelledby="books-heading">
-        <h2 id="books-heading" class="panel-title" data-i18n="section_books">Books Queue</h2>
+        <div class="panel-header-row">
+          <h2 id="books-heading" class="panel-title" data-i18n="section_books">Books Queue</h2>
+          <div
+            id="view-mode-switch"
+            class="view-switch"
+            role="group"
+            aria-label="View mode"
+          >
+            <button
+              type="button"
+              id="view-compact"
+              class="view-btn is-active"
+              data-view="compact"
+              aria-pressed="true"
+              data-i18n="view_compact"
+            >
+              Compact
+            </button>
+            <button
+              type="button"
+              id="view-detailed"
+              class="view-btn"
+              data-view="detailed"
+              aria-pressed="false"
+              data-i18n="view_detailed"
+            >
+              Detailed
+            </button>
+          </div>
+        </div>
 
         <div
           id="dropzone"
@@ -487,7 +518,16 @@
         <div id="upload-alerts" class="alerts-stack" aria-live="polite"></div>
 
         <div id="batch-bar" class="batch-bar" hidden>
-          <span id="queue-summary" class="queue-summary"></span>
+          <div class="batch-info">
+            <span id="queue-summary" class="queue-summary"></span>
+            <span
+              id="batch-progress"
+              class="batch-pill batch-progress"
+              aria-live="polite"
+              hidden
+            ></span>
+            <span id="batch-savings" class="batch-pill batch-savings" hidden></span>
+          </div>
           <div class="batch-actions">
             <button type="button" id="btn-optimize-all" class="btn btn-primary" disabled>
               Optimize All
@@ -516,7 +556,7 @@
           No books added yet. Drop one or more EPUBs to inspect and optimize.
         </p>
 
-        <div id="books-list" class="books-list"></div>
+        <div id="books-list" class="books-list" data-view="compact"></div>
       </section>
     </main>
 

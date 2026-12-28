@@ -30,14 +30,20 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 BUILD_WEB_SCRIPT = REPO_ROOT / "scripts" / "build_web.py"
 
 
-def _extract_js_locale_keys(source: str, locale: str) -> set[str]:
-    """Extract top-level string keys from MESSAGES.<locale> in static/i18n.js."""
+def _extract_js_locale_entries(source: str, locale: str) -> dict[str, str]:
+    """Extract top-level string entries from MESSAGES.<locale> in static/i18n.js."""
     marker = f"  {locale}: {{"
     start = source.index(marker) + len(marker)
     # Find matching closing brace at indentation level 2 ("  },")
     end = source.index("\n  },", start)
     block = source[start:end]
-    return set(re.findall(r"^\s{4}([a-z][a-z0-9_]*)\s*:", block, flags=re.MULTILINE))
+    return dict(
+        re.findall(
+            r'^\s{4}([a-z][a-z0-9_]*)\s*:\s*\n?\s*"((?:\\.|[^"\\])*)"',
+            block,
+            flags=re.MULTILINE,
+        )
+    )
 
 
 def test_web_api_lifecycle_inspect_process_edits_and_build_zip(tmp_path: Path) -> None:
@@ -189,8 +195,10 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
 
     # Verify i18n.js 1:1 key parity between en and it
     i18n_src = i18n_path.read_text(encoding="utf-8")
-    en_keys = _extract_js_locale_keys(i18n_src, "en")
-    it_keys = _extract_js_locale_keys(i18n_src, "it")
+    en_entries = _extract_js_locale_entries(i18n_src, "en")
+    it_entries = _extract_js_locale_entries(i18n_src, "it")
+    en_keys = set(en_entries)
+    it_keys = set(it_entries)
     assert len(en_keys) >= 80
     assert en_keys == it_keys, (
         f"i18n key mismatch: only in en={sorted(en_keys - it_keys)}, "
@@ -214,6 +222,54 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
 
     # Verify no unsafe innerHTML sinks in static/app.js (XSS guard for untrusted EPUB metadata)
     assert "innerHTML" not in app_src
+
+    # Verify UI-01 stacked layout, in-memory Compact|Detailed switcher (zero localStorage),
+    # and non-sticky batch-bar invariants
+    style_src = style_path.read_text(encoding="utf-8")
+    assert 'class="setup-top-grid"' in index_html
+    assert {"view-mode-switch", "view-compact", "view-detailed"} <= html_ids
+    assert 'id="books-list" class="books-list" data-view="compact"' in index_html
+    assert re.search(r'viewMode:\s*"compact"', app_src)
+    assert "localStorage" not in app_src
+    assert "sessionStorage" not in app_src
+    for css_selector in (
+        ".setup-top-grid",
+        ".view-switch",
+        ".book-item-compact",
+        ".compact-drawer",
+    ):
+        assert css_selector in style_src
+    batch_bar_blocks = re.findall(r"\.batch-bar\s*\{([^}]*)\}", style_src, flags=re.DOTALL)
+    assert batch_bar_blocks, "Expected .batch-bar style rule in static/style.css"
+    assert all("sticky" not in block.lower() for block in batch_bar_blocks)
+
+    # Verify UI-02 batch-bar aggregate savings & live batch progress contracts
+    assert {"batch-bar", "queue-summary", "batch-progress", "batch-savings"} <= html_ids
+    assert 'class="batch-info"' in index_html
+    assert re.search(
+        r'<span[^>]*id="batch-progress"[^>]*aria-live="polite"[^>]*hidden',
+        index_html,
+        flags=re.DOTALL,
+    )
+    assert re.search(r'<span[^>]*id="batch-savings"[^>]*hidden', index_html)
+    for locale_entries in (en_entries, it_entries):
+        assert "{current}" in locale_entries["batch_progress"]
+        assert "{total}" in locale_entries["batch_progress"]
+        assert "{saved}" in locale_entries["batch_saved"]
+        assert "{pct}" in locale_entries["batch_saved"]
+        assert "{delta}" in locale_entries["batch_grew"]
+        assert "{pct}" in locale_entries["batch_grew"]
+    assert "function computeAggregateSavings(" in app_src
+    assert "batchProgress:" in app_src
+    for css_selector in (
+        ".batch-bar[hidden]",
+        ".batch-info",
+        ".batch-pill",
+        ".batch-pill[hidden]",
+        ".batch-progress",
+        ".batch-savings",
+    ):
+        assert css_selector in style_src
 
     # Verify manifest entries match actual built Python files and exclude CLI/tests/batch
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

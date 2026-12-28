@@ -133,6 +133,9 @@ export const MESSAGES = {
     btn_clear_all: "Clear All",
     queue_empty: "No books added yet. Drop one or more EPUBs to inspect and optimize.",
     queue_summary: "{total} book(s) · {ready} ready · {done} optimized",
+    batch_progress: "Optimizing {current} / {total}…",
+    batch_saved: "Saved {saved} ({pct}%)",
+    batch_grew: "+{delta} ({pct}%)",
     err_unsupported_ext: "Skipped \"{name}\": only .epub and .kepub.epub files are supported.",
     err_too_large: "Skipped \"{name}\": exceeds the 100 MB browser limit ({size}).",
     err_zip_failed: "Failed to build ZIP bundle: {error}",
@@ -148,7 +151,20 @@ export const MESSAGES = {
     btn_optimize: "Optimize",
     btn_reoptimize: "Re-optimize",
     btn_download: "Download .epub",
+    btn_download_short: "Download",
     btn_remove: "Remove",
+
+    // View switcher & compact drawer
+    view_mode_label: "View mode",
+    view_compact: "Compact",
+    view_detailed: "Detailed",
+    btn_details: "Details",
+    btn_hide_details: "Hide",
+    drawer_diagnostics: "Diagnostics",
+    drawer_metadata: "Metadata",
+    compact_no_details_yet: "Inspecting book details…",
+    compact_savings: "-{pct}%",
+    compact_grew: "+{pct}%",
 
     // Diagnostics badges
     badge_oversized: "Oversized chapter ({kb} KB > {limit} KB)",
@@ -330,6 +346,9 @@ export const MESSAGES = {
     btn_clear_all: "Svuota Coda",
     queue_empty: "Nessun libro aggiunto. Trascina uno o più EPUB per ispezionarli e ottimizzarli.",
     queue_summary: "{total} libr{total,plural} · {ready} pronti · {done} ottimizzati",
+    batch_progress: "Ottimizzazione {current} / {total}…",
+    batch_saved: "Risparmiati {saved} ({pct}%)",
+    batch_grew: "+{delta} ({pct}%)",
     err_unsupported_ext: "Ignorato \"{name}\": sono supportati solo file .epub e .kepub.epub.",
     err_too_large: "Ignorato \"{name}\": supera il limite browser di 100 MB ({size}).",
     err_zip_failed: "Errore nella creazione del pacchetto ZIP: {error}",
@@ -345,7 +364,20 @@ export const MESSAGES = {
     btn_optimize: "Ottimizza",
     btn_reoptimize: "Ri-ottimizza",
     btn_download: "Scarica .epub",
+    btn_download_short: "Scarica",
     btn_remove: "Rimuovi",
+
+    // View switcher & compact drawer
+    view_mode_label: "Modalità vista",
+    view_compact: "Compatta",
+    view_detailed: "Dettagliata",
+    btn_details: "Dettagli",
+    btn_hide_details: "Chiudi",
+    drawer_diagnostics: "Diagnostica",
+    drawer_metadata: "Metadati",
+    compact_no_details_yet: "Ispezione dettagli libro…",
+    compact_savings: "-{pct}%",
+    compact_grew: "+{pct}%",
 
     // Diagnostics badges
     badge_oversized: "Capitolo grande ({kb} KB > {limit} KB)",
