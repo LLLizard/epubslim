@@ -1,27 +1,59 @@
 # epubslim
 
-Deterministic, 100% local EPUB optimizer for pocket ESP32 e-ink readers (**Xteink X4 Classic**, **Xteink X4**, and **Xteink X3** across **CrossPoint** and **Stock** firmwares), sharing a single pure-Python core between a local CLI and a zero-upload Pyodide static Web App.
+Deterministic, 100% local EPUB (and `.kepub.epub`) optimizer for pocket ESP32 e-ink readers (**Xteink X4 Classic**, **Xteink X4**, and **Xteink X3**), sharing a single pure-Python core between a local CLI and a zero-upload Pyodide static Web App.
 
-> **Status:** Early development (`v0.1.0a0`) — core XHTML, DOM, text, CSS, table, and footnote pipeline complete; image optimization, splitting, TOC sync, CLI, and static Web UI in progress.
+> **Status:** Feature-complete pre-release (`v0.1.0a0`) — the full optimization pipeline, local batch CLI, static Pyodide Web App, and CI suite are implemented and verified; currently undergoing Web UI polish and `v1.0.0` pre-release verification.
 
 ## Highlights
 
-- **100% Local & Private:** Zero servers, zero uploads, zero telemetry — runs locally via Python CLI or in-browser via a Pyodide Web Worker.
-- **Book Integrity First:** Source `.epub` files are never mutated in place; outputs are written atomically via `os.replace()`. Safely preserves multilingual EPUBs (Latin/accented, Greek, Cyrillic, CJK `<ruby>` / vertical text, RTL `dir`).
-- **MCU-Friendly Output:** `mimetype` stored first (`ZIP_STORED`), pre-compressed media stored uncompressed (`ZIP_STORED`), compact UTF-8 XHTML, small-screen CSS cleanup, and clean reader navigation.
+- **Faster Loading & Lower RAM Pressure:** Automatically splits oversized XHTML chapters (`100–120 KB`), strips embedded fonts, scripts, audio/video, SMIL, Adobe XPGT, and orphan files, and stores pre-compressed images uncompressed (`ZIP_STORED`) so ESP32 readers open books and turn pages faster with less memory and battery overhead.
+- **Crisper Small-Screen Readability:** Sanitizes desktop CSS for pocket e-ink displays (removing fixed widths, floats, shadows, colors, and forced justification), linearizes wide multi-column tables, hoists footnote anchors, and optimizes images with continuous 8-bit grayscale baseline JPEG (or 2-bit indexed PNG for diagrams and Light Novel double-page spread splitting).
+- **Automatic Book & Navigation Repair:** Recovers malformed HTML into compact strict UTF-8 XHTML, unwraps Kobo `.kepub.epub` spans, fixes European mojibake without corrupting other scripts, normalizes BCP-47 language metadata for proper hyphenation, repairs broken TOC links, and synchronizes both EPUB 2 (`toc.ncx`) and EPUB 3 (`nav.xhtml`) tables of contents.
+- **Book Integrity & Multilingual Safety:** Source `.epub` files are never mutated in place (outputs are committed atomically via `os.replace()`). Enforces DRM rejection, zip-slip, decompression-bomb, and XXE protections, and preserves multilingual typography across Latin/accented, Greek, Cyrillic, CJK (`<ruby>` / vertical text), and RTL (`dir`) books by default.
+- **100% Local, Private & Dual-Surface:** Zero servers, zero uploads, zero telemetry. The same pure-Python engine powers both a batch-capable CLI and an offline-capable browser Web UI (`en`/`it`) with five presets: `balanced`, `text_only`, `illustrated_novel`, `light_novel`, and `custom`.
 
-## Current Progress
+## Supported Xteink Devices
 
-- **Done:** Safe ZIP container (zip-slip & bomb guards, DRM rejection, `.kepub.epub` handling, atomic writes), device/firmware profiles, metadata extraction & planner, XXE-safe XHTML parsing/serialization, DOM & script/media pruning, multilingual text cleanup & BCP-47 language normalization, 4.3" e-ink CSS sanitization, wide-table linearization, and footnote anchor hoisting.
-- **In Progress:** Image optimization & cover generation, chapter/double-page splitting, EPUB 2/3 TOC sync & repair, local CLI, and static Pyodide Web UI.
+| Specification | Xteink X4 Classic *(default)* | Xteink X4 | Xteink X3 |
+| --- | --- | --- | --- |
+| **Profile ID** | `x4_classic` | `x4` | `x3` |
+| **Display** | 4.3" E-Ink (4-level grayscale) | 4.3" E-Ink (4-level grayscale) | 3.7" E-Ink (4-level grayscale) |
+| **Resolution / Density** | 480 × 800 (~219 PPI) | 480 × 800 (~219 PPI) | 528 × 792 (~250 PPI) |
+| **MCU** | ESP32-S3 (dual-core) | ESP32-C3 (single-core) | ESP32-C3 (single-core) |
+| **RAM** | 512 KB SRAM + 8 MB PSRAM | ~380 KB usable SRAM (no PSRAM) | ~380 KB usable SRAM (no PSRAM) |
+| **Image Target Bounds** | 480 × 800 (max 1024 px) | 480 × 800 (max 1024 px) | 528 × 792 (max 1024 px) |
+| **Default Chapter Split** | 120 KB | 100 KB | 100 KB |
 
-## Development Setup
+## Quick Start
 
 Requires **Python 3.12+**.
 
 ```bash
 python -m venv .venv
-# Activate .venv, then:
+# Activate .venv, then install:
+pip install -e .
+
+# Optimize a single book (defaults: --device x4_classic --preset balanced)
+epubslim optimize book.epub
+
+# Batch-optimize a library folder for Xteink X3 in Text-Only mode
+epubslim optimize ./library -r -d ./optimized --device x3 --preset text_only
+
+# Inspect an EPUB or list all device profiles & presets
+epubslim inspect book.epub
+epubslim profiles
+```
+
+To build and preview the static Pyodide Web App locally:
+
+```bash
+python scripts/build_web.py
+python -m http.server -d dist 8000
+```
+
+## Development & Verification
+
+```bash
 pip install -e ".[dev]"
 
 # Fast offline checks (lint, format, mypy, pure unit tests)
