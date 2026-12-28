@@ -288,3 +288,123 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
     )
     assert rep["success"] is True
     assert_valid_epub_zip(ep2_out.read_bytes(), require_stored_media=True)
+
+
+def _compute_winning_declarations(
+    css_source: str,
+    element_classes: set[str],
+    element_id: str | None = None,
+) -> dict[str, str]:
+    """Compute winning top-level CSS declarations by (specificity, source order)."""
+    # Strip comments and @media blocks so only base (unconditional) rules are evaluated.
+    cleaned = re.sub(r"/\*.*?\*/", "", css_source, flags=re.DOTALL)
+    no_media: list[str] = []
+    idx = 0
+    while idx < len(cleaned):
+        media_match = re.search(r"@media\b[^{]*\{", cleaned[idx:])
+        if not media_match:
+            no_media.append(cleaned[idx:])
+            break
+        start = idx + media_match.start()
+        no_media.append(cleaned[idx:start])
+        pos = idx + media_match.end()
+        depth = 1
+        while pos < len(cleaned) and depth > 0:
+            if cleaned[pos] == "{":
+                depth += 1
+            elif cleaned[pos] == "}":
+                depth -= 1
+            pos += 1
+        idx = pos
+    base_css = "".join(no_media)
+
+    winners: dict[str, tuple[tuple[int, int, int], int, str]] = {}
+    order = 0
+    for rule_match in re.finditer(r"([^{}@]+)\{([^{}]*)\}", base_css):
+        selectors_raw, body = rule_match.group(1), rule_match.group(2)
+        decls: list[tuple[str, str]] = []
+        for decl in body.split(";"):
+            if ":" not in decl:
+                continue
+            prop, val = decl.split(":", 1)
+            prop = prop.strip().lower()
+            val = val.strip()
+            if prop and val:
+                decls.append((prop, val))
+
+        for raw_sel in selectors_raw.split(","):
+            sel = raw_sel.strip()
+            if not sel or any(ch in sel for ch in (" ", ">", "+", "~", ":", "[")):
+                continue
+            ids = re.findall(r"#([A-Za-z0-9_-]+)", sel)
+            classes = re.findall(r"\.([A-Za-z0-9_-]+)", sel)
+            if not ids and not classes:
+                continue
+            if any(i != element_id for i in ids):
+                continue
+            if not set(classes).issubset(element_classes):
+                continue
+            spec = (len(ids), len(classes), 0)
+            order += 1
+            for prop, val in decls:
+                prev = winners.get(prop)
+                if prev is None or (spec, order) >= (prev[0], prev[1]):
+                    winners[prop] = (spec, order, val)
+
+    return {prop: val for prop, (_, _, val) in winners.items()}
+
+
+def test_web_ui_css_preset_stability_and_compact_cover_cascade() -> None:
+    """Regression guard for preset description height stability and compact cover sizing."""
+    style_src = (REPO_ROOT / "static" / "style.css").read_text(encoding="utf-8")
+
+    # 1. Preset description (.hint-text / #preset-description) must reserve fixed vertical height
+    #    so switching presets never shifts the Advanced Controls bar vertically.
+    hint_styles = _compute_winning_declarations(
+        style_src,
+        element_classes={"hint-text"},
+        element_id="preset-description",
+    )
+    assert "min-height" in hint_styles, (
+        "Expected #preset-description / .hint-text to reserve vertical min-height"
+    )
+    assert "line-height" in hint_styles, (
+        "Expected #preset-description / .hint-text to declare explicit line-height"
+    )
+
+    # 2. Compact cover element has class="cover-box cover-box-mini"; winning width/height must
+    #    not be overridden by .cover-box (64x92) and must fit .compact-row's first grid column.
+    compact_row_styles = _compute_winning_declarations(
+        style_src,
+        element_classes={"compact-row"},
+    )
+    grid_cols = compact_row_styles.get("grid-template-columns", "")
+    first_col = grid_cols.split()[0] if grid_cols else ""
+    assert first_col == "38px", f"Expected .compact-row first column 38px, got {first_col!r}"
+
+    mini_cover_styles = _compute_winning_declarations(
+        style_src,
+        element_classes={"cover-box", "cover-box-mini"},
+    )
+    assert mini_cover_styles.get("width") == first_col, (
+        f"Compact cover width {mini_cover_styles.get('width')!r} overflows "
+        f".compact-row first column {first_col!r}"
+    )
+    assert mini_cover_styles.get("height") == "54px", (
+        f"Expected compact cover height '54px', got {mini_cover_styles.get('height')!r}"
+    )
+
+    # 3. Other compact modifier classes must also win over their base classes in the cascade.
+    compact_badges_styles = _compute_winning_declarations(
+        style_src,
+        element_classes={"badges-row", "badges-row-compact"},
+    )
+    assert compact_badges_styles.get("margin-top") == "0"
+    assert compact_badges_styles.get("gap") == "0.3rem"
+
+    compact_progress_styles = _compute_winning_declarations(
+        style_src,
+        element_classes={"progress-wrap", "progress-wrap-compact"},
+    )
+    assert compact_progress_styles.get("width") == "136px"
+    assert compact_progress_styles.get("gap") == "0.2rem"
