@@ -20,7 +20,6 @@ Deterministic, 100% local EPUB (and `.kepub.epub`) optimizer for pocket ESP32 e-
 | **MCU** | ESP32-S3 (dual-core) | ESP32-C3 (single-core) | ESP32-C3 (single-core) |
 | **RAM** | 512 KB SRAM + 8 MB PSRAM | ~380 KB usable SRAM (no PSRAM) | ~380 KB usable SRAM (no PSRAM) |
 | **Image Target Bounds** | 480 × 800 (max 1024 px) | 480 × 800 (max 1024 px) | 528 × 792 (max 1024 px) |
-| **Default Chapter Split** | 120 KB | 100 KB | 100 KB |
 
 ## Presets Guide
 
@@ -31,6 +30,8 @@ Deterministic, 100% local EPUB (and `.kepub.epub`) optimizer for pocket ESP32 e-
 | `illustrated_novel` | Books with maps, diagrams, line-art, and photos | Auto-selects 2-bit indexed PNG for low-color diagrams/ornaments and 8-bit grayscale JPEG (Q82, 1.20× contrast) for photos | Device default chapter split + full CSS/DOM/TOC optimization |
 | `light_novel` | Light novels and illustrated spreads | 8-bit grayscale JPEG + automatic landscape double-page spread splitting in reading order | Device default chapter split; preserves HTML tables (`linearize_tables=False`) |
 | `custom` | Fine-grained overrides | Starts from `balanced` defaults | Customize any option via CLI flags or the Web UI **Advanced Controls** panel |
+
+> **Default chapter split:** `epubslim` splits oversized XHTML chapters at **120 KB** for `x4_classic` and **100 KB** for `x4` / `x3` as a heuristic tuned to each reader's available RAM. You can override or disable it via `--chapter-max-kb` / `--no-split-chapters` or the Web UI **Advanced Controls**.
 
 ## CLI Usage
 
@@ -105,13 +106,6 @@ python scripts/build_web.py
 python -m http.server -d dist 8000
 # Open http://localhost:8000 in a modern browser
 ```
-
-### Static Hosting (GitHub Pages / Cloudflare Pages)
-
-`python scripts/build_web.py` generates a self-contained static site in `dist/`:
-- Includes `dist/.nojekyll` for **GitHub Pages** static publishing.
-- Includes `dist/_headers` for **Cloudflare Pages** (security & caching headers).
-- Contains only runtime-safe Python modules (`epubslim/core`, `epubslim/engine` minus `batch.py`, `epubslim/web`), static UI assets, and the vendored pure-Python `cssutils` wheel (`tests/` and `cli/` are strictly excluded).
 
 ## Development & Verification
 
