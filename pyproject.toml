@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "epubslim"
-version = "0.1.0a0"
+version = "1.0.0"
 description = "Deterministic local EPUB optimizer for Xteink pocket e-ink readers (CLI & Pyodide Web)"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
 keywords = ["epub", "e-ink", "xteink", "crosspoint", "pyodide", "ebook"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: End Users/Desktop",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
@@ -31,6 +31,12 @@ dev = [
     "mypy>=1.13.0",
     "pip-audit>=2.7.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/LLLizard/epubslim"
+Repository = "https://github.com/LLLizard/epubslim"
+Issues = "https://github.com/LLLizard/epubslim/issues"
+Changelog = "https://github.com/LLLizard/epubslim/blob/main/CHANGELOG.md"
 
 [project.scripts]
 epubslim = "epubslim.cli.__main__:main"

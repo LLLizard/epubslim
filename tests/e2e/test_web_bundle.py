@@ -214,24 +214,61 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
     missing_ids = sorted(js_ids - html_ids)
     assert not missing_ids, f"app.js references DOM IDs missing in index.html: {missing_ids}"
 
-    # Verify every data-i18n key in index.html and static t("...") key in app.js exists in i18n.js
+    # Verify every data-i18n key in index.html and static t("...") key in app.js exists in i18n.js,
+    # and zero unused i18n keys remain.
     html_i18n_keys = set(re.findall(r'data-i18n="([^"]+)"', index_html))
     js_i18n_keys = set(re.findall(r'\bt\("([a-z][a-z0-9_]*)"', app_src))
     missing_i18n = sorted((html_i18n_keys | js_i18n_keys) - en_keys)
     assert not missing_i18n, f"index.html/app.js references missing i18n keys: {missing_i18n}"
 
+    used_i18n_keys = set(html_i18n_keys)
+    for key in en_keys:
+        if key in app_src or key.startswith(("preset_", "status_boot_")):
+            used_i18n_keys.add(key)
+    unused_i18n = sorted(en_keys - used_i18n_keys)
+    assert not unused_i18n, f"Unused i18n keys in static/i18n.js: {unused_i18n}"
+
+    # Verify RTL split label accuracy (no misleading counter-clockwise rotation wording).
+    assert "rtl" in en_entries["opt_ln_rotate_left"].lower()
+    assert "rtl" in it_entries["opt_ln_rotate_left"].lower()
+    assert "counter-clockwise" not in en_entries["opt_ln_rotate_left"].lower()
+    assert "antiorario" not in it_entries["opt_ln_rotate_left"].lower()
+
     # Verify no unsafe innerHTML sinks in static/app.js (XSS guard for untrusted EPUB metadata)
     assert "innerHTML" not in app_src
 
-    # Verify UI-01 stacked layout, in-memory Compact|Detailed switcher (zero localStorage),
-    # and non-sticky batch-bar invariants
+    # Verify zero localStorage/sessionStorage usage across all static JS assets and EN default lang.
+    for js_name, js_src in (("app.js", app_src), ("i18n.js", i18n_src), ("worker.js", worker_src)):
+        assert "localStorage" not in js_src, f"Unexpected localStorage usage in {js_name}"
+        assert "sessionStorage" not in js_src, f"Unexpected sessionStorage usage in {js_name}"
+    assert 'export const DEFAULT_LANG = "en";' in i18n_src
+    assert re.search(r"lang:\s*DEFAULT_LANG", app_src)
+
+    # Verify worker crash handling rejects pending RPC promises, #text-suboptions inputs disable
+    # natively for keyboard users, and #dropzone avoids nested role="button" around #btn-browse.
+    worker_err_block = app_src[app_src.index('worker.addEventListener("error"') :]
+    worker_err_block = worker_err_block[: worker_err_block.index("});")]
+    assert "pendingRpc.clear()" in worker_err_block
+    assert "entry.reject(" in worker_err_block
+    assert 'dom.textSuboptions.querySelectorAll("input")' in app_src
+    assert "isAnyProcessing" in app_src
+    assert "image/svg+xml" in app_src
+    dropzone_tag = re.search(r'<div[^>]*id="dropzone"[^>]*>', index_html)
+    assert dropzone_tag is not None
+    assert 'role="button"' not in dropzone_tag.group(0)
+
+    # Verify dist/_headers emits both security headers and caching rules.
+    headers_text = (dist_dir / "_headers").read_text(encoding="utf-8")
+    assert "X-Content-Type-Options: nosniff" in headers_text
+    assert "Referrer-Policy: no-referrer" in headers_text
+    assert "Cache-Control: public, max-age=300" in headers_text
+
+    # Verify UI-01 stacked layout, in-memory Compact|Detailed switcher, and non-sticky batch-bar
     style_src = style_path.read_text(encoding="utf-8")
     assert 'class="setup-top-grid"' in index_html
     assert {"view-mode-switch", "view-compact", "view-detailed"} <= html_ids
     assert 'id="books-list" class="books-list" data-view="compact"' in index_html
     assert re.search(r'viewMode:\s*"compact"', app_src)
-    assert "localStorage" not in app_src
-    assert "sessionStorage" not in app_src
     for css_selector in (
         ".setup-top-grid",
         ".view-switch",

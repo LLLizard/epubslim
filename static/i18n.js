@@ -2,7 +2,6 @@
 
 export const DEFAULT_LANG = "en";
 export const SUPPORTED_LANGS = ["en", "it"];
-const STORAGE_KEY = "epubslim.lang";
 
 export const MESSAGES = {
   en: {
@@ -61,7 +60,7 @@ export const MESSAGES = {
     opt_unwrap_svg: "Unwrap inline SVG image wrappers",
     opt_remove_orphans: "Remove unreferenced orphan images",
     opt_ln_mode: "Split Light Novel double-page spreads",
-    opt_ln_rotate_left: "Rotate landscape spreads counter-clockwise",
+    opt_ln_rotate_left: "RTL reading order (right page first)",
     opt_generate_cover: "Generate cover if missing",
 
     // CSS options
@@ -274,7 +273,7 @@ export const MESSAGES = {
     opt_unwrap_svg: "Estrai immagini da wrapper SVG inline",
     opt_remove_orphans: "Rimuovi immagini orfane non referenziate",
     opt_ln_mode: "Dividi doppie pagine Light Novel",
-    opt_ln_rotate_left: "Ruota doppie pagine in senso antiorario",
+    opt_ln_rotate_left: "Ordine di lettura RTL (pagina destra prima)",
     opt_generate_cover: "Genera copertina se assente",
 
     // CSS options
@@ -431,29 +430,6 @@ export const MESSAGES = {
     footer_note: "epubslim · Licenza MIT · 100% client-side WebAssembly (Pyodide)",
   },
 };
-
-export function getStoredLanguage() {
-  try {
-    const saved = window.localStorage.getItem(STORAGE_KEY);
-    if (saved && SUPPORTED_LANGS.includes(saved)) {
-      return saved;
-    }
-  } catch {
-    // Ignore storage restriction errors in sandboxed/private browsers.
-  }
-  return DEFAULT_LANG;
-}
-
-export function storeLanguage(lang) {
-  if (!SUPPORTED_LANGS.includes(lang)) {
-    return;
-  }
-  try {
-    window.localStorage.setItem(STORAGE_KEY, lang);
-  } catch {
-    // Ignore storage restriction errors.
-  }
-}
 
 export function translate(lang, key, params = {}) {
   const dict = MESSAGES[lang] || MESSAGES[DEFAULT_LANG];

@@ -32,7 +32,7 @@
             </span>
           </div>
 
-          <div class="lang-switch" role="group" aria-label="Language">
+          <div id="lang-switch" class="lang-switch" role="group" aria-label="Language">
             <button type="button" class="lang-btn is-active" id="lang-en" data-lang="en">EN</button>
             <button type="button" class="lang-btn" id="lang-it" data-lang="it">IT</button>
           </div>
@@ -169,7 +169,7 @@
 
               <label class="check-field check-indent">
                 <input type="checkbox" id="opt-images-ln-rotate-left" checked />
-                <span data-i18n="opt_ln_rotate_left">Rotate landscape spreads counter-clockwise</span>
+                <span data-i18n="opt_ln_rotate_left">RTL reading order (right page first)</span>
               </label>
 
               <label class="check-field">
@@ -490,13 +490,7 @@
           </div>
         </div>
 
-        <div
-          id="dropzone"
-          class="dropzone"
-          tabindex="0"
-          role="button"
-          aria-controls="file-input"
-        >
+        <div id="dropzone" class="dropzone">
           <input
             type="file"
             id="file-input"

@@ -1,6 +1,6 @@
 // Client-side controller for epubslim Web UI (pure ES module, zero external frameworks).
 
-import { getStoredLanguage, storeLanguage, translate } from "./i18n.js";
+import { DEFAULT_LANG, translate } from "./i18n.js";
 
 const DEFAULT_MAX_FILE_SIZE = 100 * 1024 * 1024; // 100 MiB fallback prior to worker init
 
@@ -22,7 +22,7 @@ const FALLBACK_PROFILES = {
 };
 
 const state = {
-  lang: getStoredLanguage(),
+  lang: DEFAULT_LANG, // in-memory only ("en" default), zero storage writes
   runtimeReady: false,
   runtimePhase: "pyodide",
   runtimeError: "",
@@ -47,6 +47,7 @@ const pendingRpc = new Map();
 const dom = {
   runtimePill: document.getElementById("runtime-pill"),
   runtimeStatusText: document.getElementById("runtime-status-text"),
+  langSwitch: document.getElementById("lang-switch"),
   langEn: document.getElementById("lang-en"),
   langIt: document.getElementById("lang-it"),
   deviceSelector: document.getElementById("device-selector"),
@@ -167,6 +168,8 @@ function detectCoverDataUri(base64Str) {
     mime = "image/webp";
   } else if (compact.startsWith("R0lGO")) {
     mime = "image/gif";
+  } else if (compact.startsWith("PHN2Zy") || compact.startsWith("PD94bWw")) {
+    mime = "image/svg+xml";
   }
   return `data:${mime};base64,${compact}`;
 }
@@ -238,8 +241,14 @@ function setupWorker() {
   });
 
   worker.addEventListener("error", (err) => {
+    const message = err.message || "Web Worker crashed";
     state.runtimeReady = false;
-    state.runtimeError = err.message || "Web Worker crashed";
+    state.runtimeError = message;
+    const crashError = new Error(message);
+    for (const entry of pendingRpc.values()) {
+      entry.reject(crashError);
+    }
+    pendingRpc.clear();
     renderRuntimeStatus();
   });
 }
@@ -280,6 +289,9 @@ function applyStaticTranslations() {
 
   dom.optStructDefaultLang.placeholder = t("opt_default_lang_placeholder");
   dom.optMetaFilenameTemplate.placeholder = t("opt_filename_template_placeholder");
+  if (dom.langSwitch) {
+    dom.langSwitch.setAttribute("aria-label", t("lang_label"));
+  }
   if (dom.viewModeSwitch) {
     dom.viewModeSwitch.setAttribute("aria-label", t("view_mode_label"));
   }
@@ -458,7 +470,11 @@ function syncDependentControls() {
   dom.optImagesSmallKb.disabled = !dom.optImagesSkipSmall.checked;
   dom.optImagesLnRotateLeft.disabled = !dom.optImagesLnMode.checked;
   dom.optStructChapterMaxKb.disabled = !dom.optStructSplitChapters.checked;
-  dom.textSuboptions.classList.toggle("is-disabled", !dom.optTextEnabled.checked);
+  const textDisabled = !dom.optTextEnabled.checked;
+  dom.textSuboptions.classList.toggle("is-disabled", textDisabled);
+  for (const input of dom.textSuboptions.querySelectorAll("input")) {
+    input.disabled = textDisabled;
+  }
   dom.customTemplateBlock.hidden = dom.optMetaFilenameFormat.value !== "custom";
 }
 
@@ -927,13 +943,16 @@ function updateBatchControls() {
     delete dom.batchSavings.dataset.saved;
   }
 
+  const isAnyProcessing = state.books.some((b) => b.status === "processing");
+  const isBusy = state.isBatchRunning || isAnyProcessing;
+
   dom.btnOptimizeAll.textContent = t("btn_optimize_all", { count: readyCount });
   dom.btnOptimizeAll.disabled =
-    !state.runtimeReady || !state.optionsValid || state.isBatchRunning || readyCount === 0;
+    !state.runtimeReady || !state.optionsValid || isBusy || readyCount === 0;
 
   dom.btnDownloadZip.hidden = doneCount < 2;
-  dom.btnDownloadZip.disabled = !state.runtimeReady || state.isBatchRunning || doneCount < 2;
-  dom.btnClearAll.disabled = state.isBatchRunning || total === 0;
+  dom.btnDownloadZip.disabled = !state.runtimeReady || isBusy || doneCount < 2;
+  dom.btnClearAll.disabled = isBusy || total === 0;
 }
 
 function updateBookProgressDom(book) {
@@ -1593,13 +1612,11 @@ function renderQueue() {
 function bindEvents() {
   dom.langEn.addEventListener("click", () => {
     state.lang = "en";
-    storeLanguage("en");
     applyStaticTranslations();
   });
 
   dom.langIt.addEventListener("click", () => {
     state.lang = "it";
-    storeLanguage("it");
     applyStaticTranslations();
   });
 
@@ -1664,13 +1681,6 @@ function bindEvents() {
 
   dom.dropzone.addEventListener("click", () => {
     dom.fileInput.click();
-  });
-
-  dom.dropzone.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      dom.fileInput.click();
-    }
   });
 
   dom.fileInput.addEventListener("change", () => {

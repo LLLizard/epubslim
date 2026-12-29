@@ -21,7 +21,13 @@ EXCLUDED_REL_FILES: frozenset[str] = frozenset({"__main__.py", "engine/batch.py"
 EXCLUDED_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo"})
 
 HEADERS_CONTENT = (
-    "/py/*\n  Cache-Control: public, max-age=300\n/static/*\n  Cache-Control: public, max-age=300\n"
+    "/*\n"
+    "  X-Content-Type-Options: nosniff\n"
+    "  Referrer-Policy: no-referrer\n"
+    "/py/*\n"
+    "  Cache-Control: public, max-age=300\n"
+    "/static/*\n"
+    "  Cache-Control: public, max-age=300\n"
 )
 
 
