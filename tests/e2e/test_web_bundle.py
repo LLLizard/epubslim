@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from lxml import etree
 from tests.testkit import (
     assert_opf_manifest_and_spine_valid,
     assert_toc_targets_resolve,
@@ -143,9 +145,15 @@ def test_web_api_lifecycle_inspect_process_edits_and_build_zip(tmp_path: Path) -
 
 def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None:
     dist_dir = tmp_path / "dist"
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"EPUBSLIM_SITE_URL", "EPUBSLIM_GOOGLE_SITE_VERIFICATION"}
+    }
     proc = subprocess.run(
         [sys.executable, str(BUILD_WEB_SCRIPT), "--output-dir", str(dist_dir)],
         cwd=REPO_ROOT,
+        env=clean_env,
         capture_output=True,
         text=True,
         check=False,
@@ -173,6 +181,10 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
         dist_dir / ".nojekyll",
     ):
         assert required.is_file(), f"Missing static bundle asset: {required}"
+
+    # Default local builds must stay host-agnostic and clean of deployment-specific files/tokens.
+    assert not (dist_dir / "robots.txt").exists()
+    assert not (dist_dir / "sitemap.xml").exists()
 
     # Verify worker.js contract: pinned Pyodide, mkdirTree loader, vendored wheel, RPC actions
     worker_src = worker_path.read_text(encoding="utf-8")
@@ -263,6 +275,12 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
     assert "Referrer-Policy: no-referrer" in headers_text
     assert "Cache-Control: public, max-age=300" in headers_text
 
+    # Default local index.html must remain free of host-specific SEO or verification tokens.
+    assert "google-site-verification" not in index_html
+    assert 'rel="canonical"' not in index_html
+    assert "application/ld+json" not in index_html
+    assert "pages.dev" not in index_html
+
     # Verify UI-01 stacked layout, in-memory Compact|Detailed switcher, and non-sticky batch-bar
     style_src = style_path.read_text(encoding="utf-8")
     assert 'class="setup-top-grid"' in index_html
@@ -325,6 +343,77 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
     )
     assert rep["success"] is True
     assert_valid_epub_zip(ep2_out.read_bytes(), require_stored_media=True)
+
+
+def test_web_bundle_opt_in_seo_and_verification_injection(tmp_path: Path) -> None:
+    """Opt-in EPUBSLIM_* env vars inject SEO/verification artifacts only into dist/."""
+    dist_dir = tmp_path / "dist-seo"
+    env = dict(os.environ)
+    env["EPUBSLIM_SITE_URL"] = "https://example.invalid/"
+    env["EPUBSLIM_GOOGLE_SITE_VERIFICATION"] = "synthetic-verify-token-123"
+
+    proc = subprocess.run(
+        [sys.executable, str(BUILD_WEB_SCRIPT), "--output-dir", str(dist_dir)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"build_web.py failed:\n{proc.stdout}\n{proc.stderr}"
+
+    index_html = (dist_dir / "index.html").read_text(encoding="utf-8")
+    assert (
+        '<meta name="google-site-verification" content="synthetic-verify-token-123" />'
+        in index_html
+    )
+    assert '<link rel="canonical" href="https://example.invalid/" />' in index_html
+    assert 'property="og:url" content="https://example.invalid/"' in index_html
+    assert 'property="og:type" content="website"' in index_html
+    assert 'name="twitter:card" content="summary"' in index_html
+
+    ld_match = re.search(
+        r'<script\s+type="application/ld\+json"\s*>(.*?)</script>',
+        index_html,
+        flags=re.DOTALL,
+    )
+    assert ld_match is not None
+    ld_data = json.loads(ld_match.group(1))
+    assert ld_data["@type"] == "WebApplication"
+    assert ld_data["name"] == "epubslim"
+    assert ld_data["url"] == "https://example.invalid/"
+
+    robots_text = (dist_dir / "robots.txt").read_text(encoding="utf-8")
+    assert "User-agent: *" in robots_text
+    assert "Allow: /" in robots_text
+    assert "Disallow: /py/" in robots_text
+    assert "Sitemap: https://example.invalid/sitemap.xml" in robots_text
+
+    sitemap_parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False)
+    sitemap_root = etree.fromstring((dist_dir / "sitemap.xml").read_bytes(), parser=sitemap_parser)
+    locs = sitemap_root.xpath(
+        "//sm:loc/text()",
+        namespaces={"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"},
+    )
+    assert locs == ["https://example.invalid/"]
+
+    # Source repo index.html must remain completely untouched.
+    repo_index_html = (REPO_ROOT / "index.html").read_text(encoding="utf-8")
+    assert "synthetic-verify-token-123" not in repo_index_html
+    assert "example.invalid" not in repo_index_html
+
+    # Invalid site URLs must fail cleanly with non-zero exit code.
+    bad_env = dict(os.environ)
+    bad_env["EPUBSLIM_SITE_URL"] = "ftp://example.invalid"
+    bad_proc = subprocess.run(
+        [sys.executable, str(BUILD_WEB_SCRIPT), "--output-dir", str(tmp_path / "dist-bad")],
+        cwd=REPO_ROOT,
+        env=bad_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode != 0
 
 
 def _compute_winning_declarations(

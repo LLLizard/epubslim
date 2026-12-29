@@ -2,19 +2,31 @@
 
 Copies index.html, static/, and Pyodide-safe src/epubslim/ runtime modules
 (strictly excluding cli/, tests/, __pycache__/, __main__.py, and engine/batch.py)
-into dist/py/epubslim/, writes sorted POSIX dist/py/manifest.json, dist/_headers,
-and dist/.nojekyll for Cloudflare Pages and GitHub Pages compatibility.
+into dist/py/epubslim/, and writes sorted POSIX dist/py/manifest.json,
+dist/_headers, and dist/.nojekyll for Cloudflare Pages and GitHub Pages
+compatibility.
+
+When optional deployment settings (--site-url / EPUBSLIM_SITE_URL and/or
+--google-site-verification / EPUBSLIM_GOOGLE_SITE_VERIFICATION) are provided,
+build_web.py injects SEO/verification metadata into dist/index.html and emits
+dist/robots.txt and dist/sitemap.xml while keeping repository sources and local
+builds completely clean and host-agnostic.
 """
 
 from __future__ import annotations
 
 import argparse
+import html
 import json
+import os
 import shutil
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "dist"
+ENV_SITE_URL = "EPUBSLIM_SITE_URL"
+ENV_GOOGLE_SITE_VERIFICATION = "EPUBSLIM_GOOGLE_SITE_VERIFICATION"
 
 EXCLUDED_DIR_NAMES: frozenset[str] = frozenset({"cli", "tests", "__pycache__"})
 EXCLUDED_REL_FILES: frozenset[str] = frozenset({"__main__.py", "engine/batch.py"})
@@ -42,13 +54,124 @@ def _should_include_py_module(rel_posix: str) -> bool:
     return rel_posix.endswith(".py")
 
 
+def _normalize_site_url(site_url: str | None) -> str | None:
+    if site_url is None:
+        return None
+    cleaned = site_url.strip().rstrip("/")
+    if not cleaned:
+        return None
+    if not cleaned.startswith(("https://", "http://")):
+        raise ValueError(f"site_url must start with http:// or https://, got {site_url!r}")
+    return cleaned
+
+
+def _normalize_verification_token(token: str | None) -> str | None:
+    if token is None:
+        return None
+    cleaned = token.strip()
+    if not cleaned:
+        return None
+    if any(ch in cleaned for ch in ("\r", "\n")):
+        raise ValueError("google_site_verification token must not contain newlines")
+    return cleaned
+
+
+def _build_head_injection(
+    site_url: str | None,
+    google_site_verification: str | None,
+) -> str:
+    snippets: list[str] = []
+    if google_site_verification is not None:
+        escaped_token = html.escape(google_site_verification, quote=True)
+        snippets.append(f'    <meta name="google-site-verification" content="{escaped_token}" />')
+    if site_url is not None:
+        canonical = f"{site_url}/"
+        escaped_canonical = html.escape(canonical, quote=True)
+        ld_payload = {
+            "@context": "https://schema.org",
+            "@type": "WebApplication",
+            "name": "epubslim",
+            "url": canonical,
+            "applicationCategory": "UtilitiesApplication",
+            "operatingSystem": "Any",
+            "description": (
+                "100% client-side EPUB optimizer for pocket e-ink readers "
+                "(Xteink X4 Classic, X4, X3) running locally in the browser with zero uploads."
+            ),
+            "offers": {
+                "@type": "Offer",
+                "price": "0",
+                "priceCurrency": "USD",
+            },
+        }
+        ld_json = json.dumps(ld_payload, indent=2).replace("</", "<\\/")
+        indented_ld = "\n".join(f"      {line}" for line in ld_json.splitlines())
+        snippets.extend(
+            [
+                f'    <link rel="canonical" href="{escaped_canonical}" />',
+                '    <meta property="og:type" content="website" />',
+                '    <meta property="og:title" content="epubslim — Local EPUB Optimizer" />',
+                '    <meta property="og:description" content="100% client-side EPUB optimizer '
+                "for pocket e-ink readers (Xteink X4 Classic, X4, X3). Zero uploads, runs "
+                'locally in your browser." />',
+                f'    <meta property="og:url" content="{escaped_canonical}" />',
+                '    <meta name="twitter:card" content="summary" />',
+                '    <meta name="twitter:title" content="epubslim — Local EPUB Optimizer" />',
+                '    <meta name="twitter:description" content="100% client-side EPUB optimizer '
+                'for pocket e-ink readers (Xteink X4 Classic, X4, X3). Zero uploads." />',
+                '    <script type="application/ld+json">',
+                indented_ld,
+                "    </script>",
+            ]
+        )
+    return "\n".join(snippets)
+
+
+def _write_index_html(
+    src_path: Path,
+    dst_path: Path,
+    site_url: str | None,
+    google_site_verification: str | None,
+) -> None:
+    injection = _build_head_injection(site_url, google_site_verification)
+    if not injection:
+        shutil.copy2(src_path, dst_path)
+        return
+    html_text = src_path.read_text(encoding="utf-8")
+    closing_head = "  </head>"
+    if closing_head not in html_text:
+        raise ValueError(f"Expected {closing_head!r} marker in {src_path}")
+    updated = html_text.replace(closing_head, f"{injection}\n{closing_head}", 1)
+    dst_path.write_text(updated, encoding="utf-8")
+
+
+def _build_robots_txt(site_url: str) -> str:
+    return f"User-agent: *\nAllow: /\nDisallow: /py/\n\nSitemap: {site_url}/sitemap.xml\n"
+
+
+def _build_sitemap_xml(site_url: str) -> str:
+    loc = xml_escape(f"{site_url}/")
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        "  <url>\n"
+        f"    <loc>{loc}</loc>\n"
+        "  </url>\n"
+        "</urlset>\n"
+    )
+
+
 def build_web_bundle(
     output_dir: Path | None = None,
     repo_root: Path | None = None,
+    site_url: str | None = None,
+    google_site_verification: str | None = None,
 ) -> list[str]:
     """Assemble the static web bundle and return the sorted manifest entries."""
     root = (repo_root or REPO_ROOT).resolve()
     dist_dir = (output_dir or (root / "dist")).resolve()
+    normalized_site_url = _normalize_site_url(site_url)
+    normalized_verification = _normalize_verification_token(google_site_verification)
 
     index_src = root / "index.html"
     static_src = root / "static"
@@ -65,7 +188,12 @@ def build_web_bundle(
         shutil.rmtree(dist_dir)
     dist_dir.mkdir(parents=True, exist_ok=True)
 
-    shutil.copy2(index_src, dist_dir / "index.html")
+    _write_index_html(
+        index_src,
+        dist_dir / "index.html",
+        site_url=normalized_site_url,
+        google_site_verification=normalized_verification,
+    )
     shutil.copytree(
         static_src,
         dist_dir / "static",
@@ -97,6 +225,15 @@ def build_web_bundle(
 
     (dist_dir / "_headers").write_text(HEADERS_CONTENT, encoding="utf-8")
     (dist_dir / ".nojekyll").write_text("", encoding="utf-8")
+    if normalized_site_url is not None:
+        (dist_dir / "robots.txt").write_text(
+            _build_robots_txt(normalized_site_url),
+            encoding="utf-8",
+        )
+        (dist_dir / "sitemap.xml").write_text(
+            _build_sitemap_xml(normalized_site_url),
+            encoding="utf-8",
+        )
 
     return manifest_entries
 
@@ -112,12 +249,38 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_OUTPUT_DIR,
         help="Target output directory for the static bundle (default: ./dist).",
     )
+    parser.add_argument(
+        "--site-url",
+        default=None,
+        help=(
+            "Optional canonical public site URL to inject SEO metadata and emit "
+            f"robots.txt/sitemap.xml (falls back to {ENV_SITE_URL})."
+        ),
+    )
+    parser.add_argument(
+        "--google-site-verification",
+        default=None,
+        help=(
+            "Optional Google Search Console verification token to inject into "
+            f"dist/index.html (falls back to {ENV_GOOGLE_SITE_VERIFICATION})."
+        ),
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    entries = build_web_bundle(output_dir=args.output_dir)
+    site_url = args.site_url if args.site_url is not None else os.environ.get(ENV_SITE_URL)
+    google_verification = (
+        args.google_site_verification
+        if args.google_site_verification is not None
+        else os.environ.get(ENV_GOOGLE_SITE_VERIFICATION)
+    )
+    entries = build_web_bundle(
+        output_dir=args.output_dir,
+        site_url=site_url,
+        google_site_verification=google_verification,
+    )
     print(f"Built web bundle in {args.output_dir} ({len(entries)} Python modules).")
     return 0
 
