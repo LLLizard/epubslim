@@ -1,4 +1,4 @@
-"""End-to-end tests for Sprint 3 S3-01 image processing, SVG unwrap, orphans & cover generation."""
+"""End-to-end tests for image processing, SVG unwrap, orphans & cover generation."""
 
 from __future__ import annotations
 

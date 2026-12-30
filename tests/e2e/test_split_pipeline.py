@@ -1,4 +1,4 @@
-"""End-to-end tests for Sprint 3 S3-02 Light Novel double-page split & chapter splitting."""
+"""End-to-end tests for Light Novel double-page split & chapter splitting."""
 
 from __future__ import annotations
 

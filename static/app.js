@@ -1,6 +1,6 @@
 // Client-side controller for epubslim Web UI (pure ES module, zero external frameworks).
 
-import { DEFAULT_LANG, translate } from "./i18n.js";
+import { DEFAULT_LANG, SUPPORTED_LANGS, translate } from "./i18n.js";
 
 const DEFAULT_MAX_FILE_SIZE = 100 * 1024 * 1024; // 100 MiB fallback prior to worker init
 
@@ -47,9 +47,7 @@ const pendingRpc = new Map();
 const dom = {
   runtimePill: document.getElementById("runtime-pill"),
   runtimeStatusText: document.getElementById("runtime-status-text"),
-  langSwitch: document.getElementById("lang-switch"),
-  langEn: document.getElementById("lang-en"),
-  langIt: document.getElementById("lang-it"),
+  langSelect: document.getElementById("lang-select"),
   deviceSelector: document.getElementById("device-selector"),
   presetSelector: document.getElementById("preset-selector"),
   presetDescription: document.getElementById("preset-description"),
@@ -277,8 +275,10 @@ function renderRuntimeStatus() {
 function applyStaticTranslations() {
   document.documentElement.lang = state.lang;
 
-  dom.langEn.classList.toggle("is-active", state.lang === "en");
-  dom.langIt.classList.toggle("is-active", state.lang === "it");
+  if (dom.langSelect) {
+    dom.langSelect.value = state.lang;
+    dom.langSelect.setAttribute("aria-label", t("lang_label"));
+  }
 
   for (const el of document.querySelectorAll("[data-i18n]")) {
     const key = el.getAttribute("data-i18n");
@@ -289,9 +289,6 @@ function applyStaticTranslations() {
 
   dom.optStructDefaultLang.placeholder = t("opt_default_lang_placeholder");
   dom.optMetaFilenameTemplate.placeholder = t("opt_filename_template_placeholder");
-  if (dom.langSwitch) {
-    dom.langSwitch.setAttribute("aria-label", t("lang_label"));
-  }
   if (dom.viewModeSwitch) {
     dom.viewModeSwitch.setAttribute("aria-label", t("view_mode_label"));
   }
@@ -1610,13 +1607,9 @@ function renderQueue() {
 }
 
 function bindEvents() {
-  dom.langEn.addEventListener("click", () => {
-    state.lang = "en";
-    applyStaticTranslations();
-  });
-
-  dom.langIt.addEventListener("click", () => {
-    state.lang = "it";
+  dom.langSelect.addEventListener("change", () => {
+    const next = dom.langSelect.value;
+    state.lang = SUPPORTED_LANGS.includes(next) ? next : DEFAULT_LANG;
     applyStaticTranslations();
   });
 

@@ -148,7 +148,12 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
     clean_env = {
         k: v
         for k, v in os.environ.items()
-        if k not in {"EPUBSLIM_SITE_URL", "EPUBSLIM_GOOGLE_SITE_VERIFICATION"}
+        if k
+        not in {
+            "EPUBSLIM_SITE_URL",
+            "EPUBSLIM_GOOGLE_SITE_VERIFICATION",
+            "EPUBSLIM_GITHUB_URL",
+        }
     }
     proc = subprocess.run(
         [sys.executable, str(BUILD_WEB_SCRIPT), "--output-dir", str(dist_dir)],
@@ -205,17 +210,20 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
     ):
         assert rpc_action in worker_src
 
-    # Verify i18n.js 1:1 key parity between en and it
+    # Verify i18n.js 1:1 key parity across all supported locales (en, it, es, fr, de)
     i18n_src = i18n_path.read_text(encoding="utf-8")
-    en_entries = _extract_js_locale_entries(i18n_src, "en")
-    it_entries = _extract_js_locale_entries(i18n_src, "it")
+    expected_langs = ("en", "it", "es", "fr", "de")
+    assert 'export const SUPPORTED_LANGS = ["en", "it", "es", "fr", "de"];' in i18n_src
+    locale_maps = {lang: _extract_js_locale_entries(i18n_src, lang) for lang in expected_langs}
+    en_entries = locale_maps["en"]
     en_keys = set(en_entries)
-    it_keys = set(it_entries)
     assert len(en_keys) >= 80
-    assert en_keys == it_keys, (
-        f"i18n key mismatch: only in en={sorted(en_keys - it_keys)}, "
-        f"only in it={sorted(it_keys - en_keys)}"
-    )
+    for lang, entries in locale_maps.items():
+        lang_keys = set(entries)
+        assert en_keys == lang_keys, (
+            f"i18n key mismatch ({lang}): only in en={sorted(en_keys - lang_keys)}, "
+            f"only in {lang}={sorted(lang_keys - en_keys)}"
+        )
 
     # Verify every getElementById(...) referenced in app.js exists in index.html
     index_html = index_path.read_text(encoding="utf-8")
@@ -240,11 +248,32 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
     unused_i18n = sorted(en_keys - used_i18n_keys)
     assert not unused_i18n, f"Unused i18n keys in static/i18n.js: {unused_i18n}"
 
-    # Verify RTL split label accuracy (no misleading counter-clockwise rotation wording).
-    assert "rtl" in en_entries["opt_ln_rotate_left"].lower()
-    assert "rtl" in it_entries["opt_ln_rotate_left"].lower()
-    assert "counter-clockwise" not in en_entries["opt_ln_rotate_left"].lower()
-    assert "antiorario" not in it_entries["opt_ln_rotate_left"].lower()
+    # Verify RTL split label accuracy and clean Advanced Controls title across all locales.
+    for lang, entries in locale_maps.items():
+        assert "rtl" in entries["opt_ln_rotate_left"].lower(), f"Missing RTL label in {lang}"
+        assert "counter-clockwise" not in entries["opt_ln_rotate_left"].lower()
+        assert "antiorario" not in entries["opt_ln_rotate_left"].lower()
+        assert "(" not in entries["advanced_summary"] and ")" not in entries["advanced_summary"], (
+            f"Unexpected parentheses in advanced_summary ({lang}): {entries['advanced_summary']!r}"
+        )
+
+    # Verify language selector dropdown, clean fallback summary, and wood-toned legend styles
+    lang_select_match = re.search(
+        r'<select[^>]*id="lang-select"[^>]*>(.*?)</select>',
+        index_html,
+        flags=re.DOTALL,
+    )
+    assert lang_select_match is not None, "Expected #lang-select dropdown in index.html"
+    lang_option_values = re.findall(r'<option\s+value="([^"]+)"', lang_select_match.group(1))
+    assert tuple(lang_option_values) == expected_langs
+    assert "lang-switch" not in html_ids
+    summary_match = re.search(
+        r'<summary[^>]*class="advanced-summary"[^>]*>(.*?)</summary>',
+        index_html,
+        flags=re.DOTALL,
+    )
+    assert summary_match is not None
+    assert "(" not in summary_match.group(1) and ")" not in summary_match.group(1)
 
     # Verify no unsafe innerHTML sinks in static/app.js (XSS guard for untrusted EPUB metadata)
     assert "innerHTML" not in app_src
@@ -275,13 +304,15 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
     assert "Referrer-Policy: no-referrer" in headers_text
     assert "Cache-Control: public, max-age=300" in headers_text
 
-    # Default local index.html must remain free of host-specific SEO or verification tokens.
+    # Default local index.html must remain free of host-specific SEO, verification, or GitHub URLs.
     assert "google-site-verification" not in index_html
     assert 'rel="canonical"' not in index_html
     assert "application/ld+json" not in index_html
     assert "pages.dev" not in index_html
+    assert "github.com" not in index_html
+    assert 'class="footer-link"' not in index_html
 
-    # Verify UI-01 stacked layout, in-memory Compact|Detailed switcher, and non-sticky batch-bar
+    # Verify stacked layout, in-memory Compact|Detailed switcher, and non-sticky batch-bar
     style_src = style_path.read_text(encoding="utf-8")
     assert 'class="setup-top-grid"' in index_html
     assert {"view-mode-switch", "view-compact", "view-detailed"} <= html_ids
@@ -298,7 +329,7 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
     assert batch_bar_blocks, "Expected .batch-bar style rule in static/style.css"
     assert all("sticky" not in block.lower() for block in batch_bar_blocks)
 
-    # Verify UI-02 batch-bar aggregate savings & live batch progress contracts
+    # Verify batch-bar aggregate savings & live batch progress contracts
     assert {"batch-bar", "queue-summary", "batch-progress", "batch-savings"} <= html_ids
     assert 'class="batch-info"' in index_html
     assert re.search(
@@ -307,7 +338,7 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
         flags=re.DOTALL,
     )
     assert re.search(r'<span[^>]*id="batch-savings"[^>]*hidden', index_html)
-    for locale_entries in (en_entries, it_entries):
+    for locale_entries in locale_maps.values():
         assert "{current}" in locale_entries["batch_progress"]
         assert "{total}" in locale_entries["batch_progress"]
         assert "{saved}" in locale_entries["batch_saved"]
@@ -317,6 +348,10 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
     assert "function computeAggregateSavings(" in app_src
     assert "batchProgress:" in app_src
     for css_selector in (
+        ".lang-select",
+        "--wood-bg:",
+        "--wood-border:",
+        "--wood-ink:",
         ".batch-bar[hidden]",
         ".batch-info",
         ".batch-pill",
@@ -325,6 +360,14 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
         ".batch-savings",
     ):
         assert css_selector in style_src
+    legend_block_match = re.search(
+        r"\.opt-group\s+legend\s*\{([^}]*)\}", style_src, flags=re.DOTALL
+    )
+    assert legend_block_match is not None
+    legend_block = legend_block_match.group(1)
+    assert "var(--wood-bg)" in legend_block
+    assert "var(--wood-border)" in legend_block
+    assert "var(--wood-ink)" in legend_block
 
     # Verify manifest entries match actual built Python files and exclude CLI/tests/batch
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -409,6 +452,64 @@ def test_web_bundle_opt_in_seo_and_verification_injection(tmp_path: Path) -> Non
         [sys.executable, str(BUILD_WEB_SCRIPT), "--output-dir", str(tmp_path / "dist-bad")],
         cwd=REPO_ROOT,
         env=bad_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode != 0
+
+
+def test_web_bundle_opt_in_github_footer_link(tmp_path: Path) -> None:
+    """Opt-in EPUBSLIM_GITHUB_URL injects a safe footer link only into dist/index.html."""
+    dist_dir = tmp_path / "dist-github"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"EPUBSLIM_SITE_URL", "EPUBSLIM_GOOGLE_SITE_VERIFICATION"}
+    }
+    env["EPUBSLIM_GITHUB_URL"] = "https://github.example.invalid/owner/epubslim"
+
+    proc = subprocess.run(
+        [sys.executable, str(BUILD_WEB_SCRIPT), "--output-dir", str(dist_dir)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"build_web.py failed:\n{proc.stdout}\n{proc.stderr}"
+
+    index_html = (dist_dir / "index.html").read_text(encoding="utf-8")
+    footer_match = re.search(
+        r'<footer\s+class="footer">(.*?)</footer>',
+        index_html,
+        flags=re.DOTALL,
+    )
+    assert footer_match is not None
+    footer_html = footer_match.group(1)
+    assert '<span data-i18n="footer_note">' in footer_html
+    assert (
+        '<a class="footer-link" href="https://github.example.invalid/owner/epubslim" '
+        'target="_blank" rel="noopener noreferrer">GitHub</a>'
+    ) in footer_html
+
+    # Source repo index.html must remain completely untouched and free of the injected URL.
+    repo_index_html = (REPO_ROOT / "index.html").read_text(encoding="utf-8")
+    assert "github.example.invalid" not in repo_index_html
+    assert 'class="footer-link"' not in repo_index_html
+
+    # Unsafe schemes (e.g. javascript:) must be rejected cleanly.
+    bad_proc = subprocess.run(
+        [
+            sys.executable,
+            str(BUILD_WEB_SCRIPT),
+            "--output-dir",
+            str(tmp_path / "dist-bad-gh"),
+            "--github-url",
+            "javascript:alert(1)",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
         capture_output=True,
         text=True,
         check=False,

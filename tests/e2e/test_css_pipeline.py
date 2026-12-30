@@ -1,4 +1,4 @@
-"""End-to-end tests for Sprint 2 S2-03 CSS & embedded font sanitization in pipeline."""
+"""End-to-end tests for CSS & embedded font sanitization in the pipeline."""
 
 from __future__ import annotations
 

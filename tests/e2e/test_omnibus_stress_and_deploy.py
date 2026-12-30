@@ -587,11 +587,9 @@ def test_e2e_static_dist_deploy_readiness_gh_pages_and_cf_pages(tmp_path: Path) 
     )
     assert proc.returncode == 0, f"build_web.py failed:\n{proc.stdout}\n{proc.stderr}"
 
-    # 1. Clean-room check: zero private docs, CLI, tests, batch pool, or bytecode in dist/.
+    # 1. Clean-room check: dist/ contains only static web assets and Pyodide runtime modules.
+    allowed_top_level = {"index.html", "static", "py", "_headers", ".nojekyll"}
     forbidden_parts = {
-        "AGENTS.md",
-        "BOARD.md",
-        "CHECKLIST.md",
         "docs",
         "tests",
         "testkit",
@@ -605,8 +603,13 @@ def test_e2e_static_dist_deploy_readiness_gh_pages_and_cf_pages(tmp_path: Path) 
     all_dist_files = [p for p in dist_dir.rglob("*") if p.is_file()]
     assert all_dist_files, "dist/ output is unexpectedly empty"
     for file_path in all_dist_files:
-        rel_parts = set(file_path.relative_to(dist_dir).parts)
-        assert not (rel_parts & forbidden_parts), f"Forbidden file leaked into dist/: {file_path}"
+        rel_parts = file_path.relative_to(dist_dir).parts
+        assert rel_parts[0] in allowed_top_level, (
+            f"Unexpected top-level entry in dist/: {file_path}"
+        )
+        assert not (set(rel_parts) & forbidden_parts), (
+            f"Forbidden file leaked into dist/: {file_path}"
+        )
         assert file_path.suffix not in {".pyc", ".pyo"}, f"Bytecode leaked into dist/: {file_path}"
 
     # 2. GitHub Pages (.nojekyll + strictly relative local asset URLs for subpath compatibility).

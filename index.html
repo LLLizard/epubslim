@@ -32,10 +32,13 @@
             </span>
           </div>
 
-          <div id="lang-switch" class="lang-switch" role="group" aria-label="Language">
-            <button type="button" class="lang-btn is-active" id="lang-en" data-lang="en">EN</button>
-            <button type="button" class="lang-btn" id="lang-it" data-lang="it">IT</button>
-          </div>
+          <select id="lang-select" class="lang-select" aria-label="Language">
+            <option value="en" selected>English</option>
+            <option value="it">Italiano</option>
+            <option value="es">Español</option>
+            <option value="fr">Français</option>
+            <option value="de">Deutsch</option>
+          </select>
         </div>
       </div>
     </header>
@@ -78,7 +81,7 @@
         <!-- Advanced Controls Accordion -->
         <details id="advanced-panel" class="advanced-panel">
           <summary class="advanced-summary" data-i18n="advanced_summary">
-            Advanced Controls (all v1 options)
+            Advanced Controls
           </summary>
 
           <div class="advanced-body">
@@ -555,8 +558,10 @@
     </main>
 
     <footer class="footer">
-      <p data-i18n="footer_note">
-        epubslim · MIT License · Pure client-side WebAssembly (Pyodide)
+      <p class="footer-line">
+        <span data-i18n="footer_note">
+          epubslim · MIT License · Pure client-side WebAssembly (Pyodide)
+        </span>
       </p>
     </footer>
 

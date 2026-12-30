@@ -1,4 +1,4 @@
-"""End-to-end tests for Sprint 2 S2-02 multilingual text cleanup and BCP-47 normalization."""
+"""End-to-end tests for multilingual text cleanup and BCP-47 normalization."""
 
 from __future__ import annotations
 

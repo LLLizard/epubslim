@@ -1,4 +1,4 @@
-"""End-to-end tests for Sprint 1 Walking Skeleton and Pyodide web bundle boundary."""
+"""End-to-end tests for pipeline pass-through, inspection, and Pyodide web bundle boundary."""
 
 from __future__ import annotations
 
@@ -472,7 +472,6 @@ def test_verify_runner_full_no_duplicate_pytest_and_no_stale_fallbacks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     verify_source = VERIFY_SCRIPT.read_text(encoding="utf-8")
-    assert "S1-03" not in verify_source
     assert "not yet scaffolded" not in verify_source
 
     spec = importlib.util.spec_from_file_location("epubslim_verify_runner", VERIFY_SCRIPT)

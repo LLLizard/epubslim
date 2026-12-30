@@ -6,11 +6,12 @@ into dist/py/epubslim/, and writes sorted POSIX dist/py/manifest.json,
 dist/_headers, and dist/.nojekyll for Cloudflare Pages and GitHub Pages
 compatibility.
 
-When optional deployment settings (--site-url / EPUBSLIM_SITE_URL and/or
---google-site-verification / EPUBSLIM_GOOGLE_SITE_VERIFICATION) are provided,
-build_web.py injects SEO/verification metadata into dist/index.html and emits
-dist/robots.txt and dist/sitemap.xml while keeping repository sources and local
-builds completely clean and host-agnostic.
+When optional deployment settings (--site-url / EPUBSLIM_SITE_URL,
+--google-site-verification / EPUBSLIM_GOOGLE_SITE_VERIFICATION, and/or
+--github-url / EPUBSLIM_GITHUB_URL) are provided, build_web.py injects
+SEO/verification metadata and/or the footer GitHub link into dist/index.html
+and emits dist/robots.txt and dist/sitemap.xml while keeping repository sources
+and local builds completely clean and host-agnostic.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "dist"
 ENV_SITE_URL = "EPUBSLIM_SITE_URL"
 ENV_GOOGLE_SITE_VERIFICATION = "EPUBSLIM_GOOGLE_SITE_VERIFICATION"
+ENV_GITHUB_URL = "EPUBSLIM_GITHUB_URL"
 
 EXCLUDED_DIR_NAMES: frozenset[str] = frozenset({"cli", "tests", "__pycache__"})
 EXCLUDED_REL_FILES: frozenset[str] = frozenset({"__main__.py", "engine/batch.py"})
@@ -60,8 +62,23 @@ def _normalize_site_url(site_url: str | None) -> str | None:
     cleaned = site_url.strip().rstrip("/")
     if not cleaned:
         return None
+    if any(ch in cleaned for ch in ("\r", "\n")):
+        raise ValueError("site_url must not contain newlines")
     if not cleaned.startswith(("https://", "http://")):
         raise ValueError(f"site_url must start with http:// or https://, got {site_url!r}")
+    return cleaned
+
+
+def _normalize_github_url(github_url: str | None) -> str | None:
+    if github_url is None:
+        return None
+    cleaned = github_url.strip()
+    if not cleaned:
+        return None
+    if any(ch in cleaned for ch in ("\r", "\n")):
+        raise ValueError("github_url must not contain newlines")
+    if not cleaned.startswith(("https://", "http://")):
+        raise ValueError(f"github_url must start with http:// or https://, got {github_url!r}")
     return cleaned
 
 
@@ -127,22 +144,45 @@ def _build_head_injection(
     return "\n".join(snippets)
 
 
+def _build_footer_github_injection(github_url: str | None) -> str:
+    if github_url is None:
+        return ""
+    escaped_url = html.escape(github_url, quote=True)
+    return (
+        '        <span class="footer-sep" aria-hidden="true">·</span>\n'
+        f'        <a class="footer-link" href="{escaped_url}" '
+        'target="_blank" rel="noopener noreferrer">GitHub</a>'
+    )
+
+
 def _write_index_html(
     src_path: Path,
     dst_path: Path,
     site_url: str | None,
     google_site_verification: str | None,
+    github_url: str | None = None,
 ) -> None:
-    injection = _build_head_injection(site_url, google_site_verification)
-    if not injection:
+    head_injection = _build_head_injection(site_url, google_site_verification)
+    footer_injection = _build_footer_github_injection(github_url)
+    if not head_injection and not footer_injection:
         shutil.copy2(src_path, dst_path)
         return
     html_text = src_path.read_text(encoding="utf-8")
-    closing_head = "  </head>"
-    if closing_head not in html_text:
-        raise ValueError(f"Expected {closing_head!r} marker in {src_path}")
-    updated = html_text.replace(closing_head, f"{injection}\n{closing_head}", 1)
-    dst_path.write_text(updated, encoding="utf-8")
+    if head_injection:
+        closing_head = "  </head>"
+        if closing_head not in html_text:
+            raise ValueError(f"Expected {closing_head!r} marker in {src_path}")
+        html_text = html_text.replace(closing_head, f"{head_injection}\n{closing_head}", 1)
+    if footer_injection:
+        closing_footer_line = "      </p>\n    </footer>"
+        if closing_footer_line not in html_text:
+            raise ValueError(f"Expected {closing_footer_line!r} marker in {src_path}")
+        html_text = html_text.replace(
+            closing_footer_line,
+            f"{footer_injection}\n{closing_footer_line}",
+            1,
+        )
+    dst_path.write_text(html_text, encoding="utf-8")
 
 
 def _build_robots_txt(site_url: str) -> str:
@@ -166,12 +206,14 @@ def build_web_bundle(
     repo_root: Path | None = None,
     site_url: str | None = None,
     google_site_verification: str | None = None,
+    github_url: str | None = None,
 ) -> list[str]:
     """Assemble the static web bundle and return the sorted manifest entries."""
     root = (repo_root or REPO_ROOT).resolve()
     dist_dir = (output_dir or (root / "dist")).resolve()
     normalized_site_url = _normalize_site_url(site_url)
     normalized_verification = _normalize_verification_token(google_site_verification)
+    normalized_github_url = _normalize_github_url(github_url)
 
     index_src = root / "index.html"
     static_src = root / "static"
@@ -193,6 +235,7 @@ def build_web_bundle(
         dist_dir / "index.html",
         site_url=normalized_site_url,
         google_site_verification=normalized_verification,
+        github_url=normalized_github_url,
     )
     shutil.copytree(
         static_src,
@@ -265,6 +308,14 @@ def build_parser() -> argparse.ArgumentParser:
             f"dist/index.html (falls back to {ENV_GOOGLE_SITE_VERIFICATION})."
         ),
     )
+    parser.add_argument(
+        "--github-url",
+        default=None,
+        help=(
+            "Optional GitHub repository/profile URL to inject as a footer link in "
+            f"dist/index.html (falls back to {ENV_GITHUB_URL})."
+        ),
+    )
     return parser
 
 
@@ -276,10 +327,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.google_site_verification is not None
         else os.environ.get(ENV_GOOGLE_SITE_VERIFICATION)
     )
+    github_url = args.github_url if args.github_url is not None else os.environ.get(ENV_GITHUB_URL)
     entries = build_web_bundle(
         output_dir=args.output_dir,
         site_url=site_url,
         google_site_verification=google_verification,
+        github_url=github_url,
     )
     print(f"Built web bundle in {args.output_dir} ({len(entries)} Python modules).")
     return 0

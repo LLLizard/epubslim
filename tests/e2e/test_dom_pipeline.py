@@ -1,4 +1,4 @@
-"""End-to-end tests for Sprint 2 S2-01 XHTML repair, DOM cleanup, and media/XPGT pruning."""
+"""End-to-end tests for XHTML repair, DOM cleanup, and media/XPGT pruning."""
 
 from __future__ import annotations
 

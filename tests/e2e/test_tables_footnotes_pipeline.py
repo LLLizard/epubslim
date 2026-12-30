@@ -1,4 +1,4 @@
-"""End-to-end tests for Sprint 2 S2-04 tables/footnotes and Vertical Slice 1 integration."""
+"""End-to-end tests for tables/footnotes normalization and full DOM/CSS/text integration."""
 
 from __future__ import annotations
 
@@ -113,7 +113,7 @@ def test_pipeline_linearizes_tables_and_hoists_footnotes_deterministically(
 def test_pipeline_vertical_slice1_combined_multilingual_dom_css_tables_footnotes(
     tmp_path: Path,
 ) -> None:
-    """Consolidated Vertical Slice 1 E2E: DOM, text, CSS, tables, and footnotes."""
+    """Consolidated E2E: DOM, text, CSS, tables, and footnotes."""
     css = (
         '@font-face { font-family: "VendorSerif"; src: url("../fonts/vendor.ttf"); }\n'
         'body { font-family: "VendorSerif", serif; color: #222; text-align: justify; }\n'
