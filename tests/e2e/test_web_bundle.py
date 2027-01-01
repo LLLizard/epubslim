@@ -171,6 +171,8 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
     index_path = dist_dir / "index.html"
     root_favicon_path = dist_dir / "favicon.ico"
     favicon_svg_path = dist_dir / "static" / "favicon.svg"
+    favicon_48_path = dist_dir / "static" / "favicon-48x48.png"
+    favicon_96_path = dist_dir / "static" / "favicon-96x96.png"
     favicon_ico_path = dist_dir / "static" / "favicon.ico"
     worker_path = dist_dir / "static" / "worker.js"
     app_path = dist_dir / "static" / "app.js"
@@ -183,6 +185,8 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
         index_path,
         root_favicon_path,
         favicon_svg_path,
+        favicon_48_path,
+        favicon_96_path,
         favicon_ico_path,
         worker_path,
         app_path,
@@ -361,17 +365,34 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
 
     # Verify real favicon assets and relative <link rel="icon"> tags in index.html.
     assert '<link rel="icon" href="./static/favicon.svg" type="image/svg+xml" />' in index_html
-    assert '<link rel="icon" href="./static/favicon.ico" sizes="32x32" />' in index_html
+    assert (
+        '<link rel="icon" href="./static/favicon-96x96.png" type="image/png" sizes="96x96" />'
+        in index_html
+    )
+    assert (
+        '<link rel="icon" href="./static/favicon-48x48.png" type="image/png" sizes="48x48" />'
+        in index_html
+    )
+    assert '<link rel="icon" href="./static/favicon.ico" sizes="16x16 32x32 48x48" />' in index_html
     svg_parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False)
     svg_root = etree.fromstring(favicon_svg_path.read_bytes(), parser=svg_parser)
     assert svg_root.tag.endswith("svg")
     assert not svg_root.xpath(".//*[local-name()='script']")
+
+    for png_path, expected_size in (
+        (favicon_48_path, (48, 48)),
+        (favicon_96_path, (96, 96)),
+    ):
+        with Image.open(png_path) as png_img:
+            assert png_img.format == "PNG"
+            assert png_img.size == expected_size
 
     ico_bytes = root_favicon_path.read_bytes()
     assert ico_bytes == favicon_ico_path.read_bytes()
     assert ico_bytes.startswith(b"\x00\x00\x01\x00")
     with Image.open(io.BytesIO(ico_bytes)) as ico_img:
         assert ico_img.format == "ICO"
+        assert {(16, 16), (32, 32), (48, 48)} <= set(ico_img.info.get("sizes", ()))
 
     # Verify brief Pyodide CDN / local-EPUB clarification note in HTML and all 5 locales.
     assert 'class="footer-runtime-note" data-i18n="footer_runtime_note"' in index_html
@@ -384,6 +405,7 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
     # Default local index.html must remain free of host-specific SEO, verification, or GitHub URLs.
     assert "google-site-verification" not in index_html
     assert 'rel="canonical"' not in index_html
+    assert 'property="og:site_name"' not in index_html
     assert "application/ld+json" not in index_html
     assert "pages.dev" not in index_html
     assert "github.com" not in index_html
@@ -488,20 +510,30 @@ def test_web_bundle_opt_in_seo_and_verification_injection(tmp_path: Path) -> Non
         in index_html
     )
     assert '<link rel="canonical" href="https://example.invalid/" />' in index_html
+    assert '<meta property="og:site_name" content="epubslim" />' in index_html
     assert 'property="og:url" content="https://example.invalid/"' in index_html
     assert 'property="og:type" content="website"' in index_html
     assert 'name="twitter:card" content="summary"' in index_html
 
-    ld_match = re.search(
+    ld_blocks = re.findall(
         r'<script\s+type="application/ld\+json"\s*>(.*?)</script>',
         index_html,
         flags=re.DOTALL,
     )
-    assert ld_match is not None
-    ld_data = json.loads(ld_match.group(1))
-    assert ld_data["@type"] == "WebApplication"
-    assert ld_data["name"] == "epubslim"
-    assert ld_data["url"] == "https://example.invalid/"
+    assert len(ld_blocks) == 2
+    ld_by_type = {json.loads(block)["@type"]: json.loads(block) for block in ld_blocks}
+    assert set(ld_by_type) == {"WebSite", "WebApplication"}
+
+    website_ld = ld_by_type["WebSite"]
+    assert website_ld["@context"] == "https://schema.org"
+    assert website_ld["name"] == "epubslim"
+    assert website_ld["alternateName"] == "example.invalid"
+    assert website_ld["url"] == "https://example.invalid/"
+
+    webapp_ld = ld_by_type["WebApplication"]
+    assert webapp_ld["@context"] == "https://schema.org"
+    assert webapp_ld["name"] == "epubslim"
+    assert webapp_ld["url"] == "https://example.invalid/"
 
     robots_text = (dist_dir / "robots.txt").read_text(encoding="utf-8")
     assert "User-agent: *" in robots_text

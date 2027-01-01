@@ -23,10 +23,12 @@ import os
 import re
 import shutil
 from pathlib import Path
+from urllib.parse import urlsplit
 from xml.sax.saxutils import escape as xml_escape
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "dist"
+SITE_NAME = "epubslim"
 ENV_SITE_URL = "EPUBSLIM_SITE_URL"
 ENV_GOOGLE_SITE_VERIFICATION = "EPUBSLIM_GOOGLE_SITE_VERIFICATION"
 ENV_GITHUB_URL = "EPUBSLIM_GITHUB_URL"
@@ -109,6 +111,16 @@ def _normalize_verification_token(token: str | None) -> str | None:
     return cleaned
 
 
+def _format_json_ld_block(payload: dict[str, object]) -> list[str]:
+    ld_json = json.dumps(payload, indent=2).replace("</", "<\\/")
+    indented_ld = "\n".join(f"      {line}" for line in ld_json.splitlines())
+    return [
+        '    <script type="application/ld+json">',
+        indented_ld,
+        "    </script>",
+    ]
+
+
 def _build_head_injection(
     site_url: str | None,
     google_site_verification: str | None,
@@ -120,10 +132,19 @@ def _build_head_injection(
     if site_url is not None:
         canonical = f"{site_url}/"
         escaped_canonical = html.escape(canonical, quote=True)
-        ld_payload = {
+        hostname = urlsplit(canonical).hostname
+        website_ld_payload: dict[str, object] = {
+            "@context": "https://schema.org",
+            "@type": "WebSite",
+            "name": SITE_NAME,
+            "url": canonical,
+        }
+        if hostname:
+            website_ld_payload["alternateName"] = hostname
+        webapp_ld_payload: dict[str, object] = {
             "@context": "https://schema.org",
             "@type": "WebApplication",
-            "name": "epubslim",
+            "name": SITE_NAME,
             "url": canonical,
             "applicationCategory": "UtilitiesApplication",
             "operatingSystem": "Any",
@@ -137,11 +158,10 @@ def _build_head_injection(
                 "priceCurrency": "USD",
             },
         }
-        ld_json = json.dumps(ld_payload, indent=2).replace("</", "<\\/")
-        indented_ld = "\n".join(f"      {line}" for line in ld_json.splitlines())
         snippets.extend(
             [
                 f'    <link rel="canonical" href="{escaped_canonical}" />',
+                f'    <meta property="og:site_name" content="{SITE_NAME}" />',
                 '    <meta property="og:type" content="website" />',
                 '    <meta property="og:title" content="epubslim — Local EPUB Optimizer" />',
                 '    <meta property="og:description" content="100% client-side EPUB optimizer '
@@ -152,9 +172,8 @@ def _build_head_injection(
                 '    <meta name="twitter:title" content="epubslim — Local EPUB Optimizer" />',
                 '    <meta name="twitter:description" content="100% client-side EPUB optimizer '
                 'for pocket e-ink readers (Xteink X4 Classic, X4, X3). Zero uploads." />',
-                '    <script type="application/ld+json">',
-                indented_ld,
-                "    </script>",
+                *_format_json_ld_block(website_ld_payload),
+                *_format_json_ld_block(webapp_ld_payload),
             ]
         )
     return "\n".join(snippets)
