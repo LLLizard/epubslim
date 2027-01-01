@@ -208,7 +208,8 @@ def _replace_html_named_entities(text: str) -> str:
 
 def _resolve_or_strip_entities(root: etree._Element) -> None:
     """Resolve standard HTML5 named entity nodes and strip unknown/XXE entity nodes."""
-    for node in list(root.iter()):
+    entities = list(root.iter(etree.Entity))
+    for node in entities:
         if isinstance(node, etree._Entity):
             parent = node.getparent()
             if parent is None:
@@ -478,12 +479,18 @@ def _normalize_empty_elements_for_xhtml(root: etree._Element) -> None:
             el.text = ""
 
 
-def serialize_xhtml(root: etree._Element, *, minify: bool = True) -> bytes:
+def serialize_xhtml(
+    root: etree._Element,
+    *,
+    minify: bool = True,
+    in_place: bool = False,
+) -> bytes:
     """Serialize an XHTML element tree to compact, strictly valid UTF-8 XML bytes.
 
     Never falls back to HTML5 method='html' and never applies pretty_print=True.
+    When ``in_place=True``, transforms ``root`` directly without cloning the tree.
     """
-    work_root = copy.deepcopy(root)
+    work_root = root if in_place else copy.deepcopy(root)
     _resolve_or_strip_entities(work_root)
     if minify:
         _minify_inter_block_whitespace(work_root)

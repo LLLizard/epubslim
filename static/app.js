@@ -560,12 +560,13 @@ function renderValidationBanner() {
 }
 
 let validationTimer = null;
-async function validateCurrentOptions() {
+async function validateCurrentOptions(paramsOverride = null) {
   if (!state.runtimeReady) {
     return true;
   }
   try {
-    const res = await callWorker("validate", { params: buildParamsFromControls() });
+    const params = paramsOverride ?? buildParamsFromControls();
+    const res = await callWorker("validate", { params });
     state.optionsValid = Boolean(res.valid);
     state.optionsError = res.error || "";
   } catch (err) {
@@ -703,13 +704,15 @@ function collectBookEdits(book) {
   return cleaned;
 }
 
-async function optimizeSingleBook(book) {
+async function optimizeSingleBook(book, { skipValidation = false, baseParams = null } = {}) {
   if (!state.runtimeReady || book.status === "drm" || book.status === "inspecting") {
     return;
   }
-  const valid = await validateCurrentOptions();
-  if (!valid) {
-    return;
+  if (!skipValidation) {
+    const valid = await validateCurrentOptions();
+    if (!valid) {
+      return;
+    }
   }
 
   clearBookBlobUrl(book);
@@ -723,7 +726,10 @@ async function optimizeSingleBook(book) {
   try {
     const buffer = await book.file.arrayBuffer();
     const bytes = new Uint8Array(buffer);
-    const params = buildParamsFromControls(collectBookEdits(book));
+    const edits = collectBookEdits(book);
+    const params = baseParams
+      ? { ...baseParams, metadata: { ...baseParams.metadata, edits } }
+      : buildParamsFromControls(edits);
 
     const { report, outputBytes } = await callWorker(
       "process",
@@ -762,7 +768,8 @@ async function optimizeAllBooks() {
   if (state.isBatchRunning || !state.runtimeReady) {
     return;
   }
-  const valid = await validateCurrentOptions();
+  const baseParams = buildParamsFromControls();
+  const valid = await validateCurrentOptions(baseParams);
   if (!valid) {
     return;
   }
@@ -795,7 +802,7 @@ async function optimizeAllBooks() {
         total: completedInBatch + remainingInQueue,
       };
       updateBatchControls();
-      await optimizeSingleBook(book);
+      await optimizeSingleBook(book, { skipValidation: true, baseParams });
       completedInBatch++;
     }
   } finally {

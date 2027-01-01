@@ -8,7 +8,7 @@ Deterministic, 100% local EPUB (and `.kepub.epub`) optimizer for pocket ESP32 e-
 - **Crisper Small-Screen Readability:** Sanitizes desktop CSS for pocket e-ink displays (removing fixed widths, floats, shadows, colors, and forced justification), linearizes wide multi-column tables, hoists footnote anchors, and optimizes images with continuous 8-bit grayscale baseline JPEG (or 2-bit indexed PNG for diagrams and Light Novel double-page spread splitting).
 - **Automatic Book & Navigation Repair:** Recovers malformed HTML into compact strict UTF-8 XHTML, unwraps Kobo `.kepub.epub` spans, repairs European mojibake without corrupting other scripts, normalizes BCP-47 language metadata for proper hyphenation, repairs broken TOC links, and synchronizes both EPUB 2 (`toc.ncx`) and EPUB 3 (`nav.xhtml`) tables of contents.
 - **Book Integrity & Multilingual Safety:** Source `.epub` files are never mutated in place (outputs are committed atomically via `os.replace()`). Enforces DRM rejection, zip-slip, decompression-bomb, and XXE protections, and preserves multilingual typography across Latin/accented, Greek, Cyrillic, CJK (`<ruby>` / vertical writing modes), and RTL (`dir`) books by default.
-- **100% Local, Private & Dual-Surface:** Zero servers, zero uploads, zero telemetry. The same pure-Python engine powers both a batch-capable CLI and an offline-capable browser Web UI (`en`/`it`).
+- **100% Local, Private & Dual-Surface:** Zero servers, zero uploads, zero telemetry. The same pure-Python engine powers both a batch-capable CLI and an offline-capable browser Web UI (`en`/`it`/`es`/`fr`/`de`).
 
 ## Supported Xteink Devices
 
@@ -95,7 +95,7 @@ epubslim profiles --json
 The Web App runs the exact same Python optimization engine locally inside a browser **Pyodide Web Worker** — books never leave your device.
 
 ### Features
-- English (`en`) and Italian (`it`) UI language switcher.
+- Multilingual UI language switcher (`en`, `it`, `es`, `fr`, `de`).
 - Side-by-side **Device** and **Preset** selectors with collapsible **Advanced Controls** for every v1 option.
 - **Books Queue** with `Compact` and `Detailed` views, live inspection diagnostics, before/after size savings, per-book reports, aggregate batch savings & progress counter, and single-file or ZIP download.
 

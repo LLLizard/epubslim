@@ -6,8 +6,9 @@ import io
 import posixpath
 import urllib.parse
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import Any, Protocol
 
 from lxml import etree
 from PIL import Image
@@ -387,6 +388,33 @@ def assert_jpeg_is_baseline_sof0(image_bytes: bytes) -> tuple[int, int]:
             raise AssertionError(f"Pillow decoded format {img.format!r}, expected 'JPEG'")
         img.load()
         return img.size
+
+
+class _HasFlattenedData(Protocol):
+    def get_flattened_data(self) -> Iterable[Any]: ...
+
+
+class _HasGetData(Protocol):
+    def getdata(self) -> Iterable[Any]: ...
+
+
+def get_flattened_image_data(
+    image: Image.Image | _HasFlattenedData | _HasGetData,
+) -> Iterable[Any]:
+    """Return flattened pixel data compatibly across Pillow 10-14+.
+
+    Pillow 12.1 deprecated ``Image.getdata()`` (slated for removal in Pillow 14)
+    in favor of ``Image.get_flattened_data()``.
+    """
+    getter = getattr(image, "get_flattened_data", None)
+    if callable(getter):
+        data: Iterable[Any] = getter()
+        return data
+    legacy_getter = getattr(image, "getdata", None)
+    if callable(legacy_getter):
+        legacy_data: Iterable[Any] = legacy_getter()
+        return legacy_data
+    raise TypeError(f"Unsupported image object without flattened pixel accessor: {type(image)!r}")
 
 
 def assert_image_dimensions_within(

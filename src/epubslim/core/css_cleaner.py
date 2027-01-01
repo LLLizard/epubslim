@@ -195,6 +195,10 @@ _COMBINATOR_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"\s*[>+~]\s*|\s+")
 _COMPOUND_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"([.#]?[^\s.#]+)")
 _TAG_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 _CSS_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"/\*.*?\*/", re.DOTALL)
+_SIMPLE_PROP_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^(?:--|-)?[A-Za-z_][A-Za-z0-9_-]*$")
+_COMPLEX_DECL_CHARS: Final[frozenset[str]] = frozenset("'\"()\\{}!")
+
+InlineStyleCache = dict[tuple[str, bool, bool, bool], tuple[str | None, int]]
 
 
 @dataclass(frozen=True)
@@ -241,6 +245,9 @@ def _make_css_parser() -> cssutils.CSSParser:
         raiseExceptions=False,
         validate=False,
     )
+
+
+_CSS_PARSER: Final[cssutils.CSSParser] = _make_css_parser()
 
 
 def _unquote_percent(value: str) -> str:
@@ -825,14 +832,413 @@ def _sanitize_style_declaration(
     return kept_decls, pruned
 
 
+def _parse_simple_declarations(raw_css: str) -> list[tuple[str, str]] | None:
+    """Fast-path parser for plain `prop: val; ...` blocks without quotes/parens/comments/!."""
+    if "/*" in raw_css or any(ch in _COMPLEX_DECL_CHARS for ch in raw_css):
+        return None
+
+    decls: list[tuple[str, str]] = []
+    for chunk in raw_css.split(";"):
+        part = chunk.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            return None
+        raw_name, _, raw_val = part.partition(":")
+        name = raw_name.strip()
+        val = raw_val.strip()
+        if not name or not val or _SIMPLE_PROP_NAME_RE.match(name) is None:
+            return None
+        decls.append((name, val))
+    return decls
+
+
+def _sanitize_raw_declaration(
+    raw_css: str,
+    options: CssOptions,
+    *,
+    is_code_context: bool,
+    preserve_width: bool,
+    is_body_text_context: bool,
+    kept_font_families: frozenset[str],
+) -> tuple[list[str], int]:
+    """Sanitize a declaration block using pure-Python fast-path, falling back to cssutils."""
+    simple_decls = _parse_simple_declarations(raw_css)
+    if simple_decls is not None:
+        kept_decls: list[str] = []
+        pruned = 0
+        for raw_name, raw_val in simple_decls:
+            out_name, out_val, changed = _sanitize_property(
+                raw_name,
+                raw_val,
+                "",
+                options,
+                is_code_context=is_code_context,
+                preserve_width=preserve_width,
+                is_body_text_context=is_body_text_context,
+                kept_font_families=kept_font_families,
+            )
+            if changed:
+                pruned += 1
+            if out_name is not None and out_val is not None:
+                kept_decls.append(f"{out_name}:{out_val}")
+        return kept_decls, pruned
+
+    decl = _CSS_PARSER.parseStyle(raw_css)
+    return _sanitize_style_declaration(
+        decl,
+        options,
+        is_code_context=is_code_context,
+        preserve_width=preserve_width,
+        is_body_text_context=is_body_text_context,
+        kept_font_families=kept_font_families,
+    )
+
+
+def _strip_css_comments(css_text: str) -> str | None:
+    """Strip CSS /* ... */ comments outside quoted strings; return None on unclosed constructs."""
+    if "/*" not in css_text:
+        return css_text
+
+    out: list[str] = []
+    idx = 0
+    length = len(css_text)
+    in_quote: str | None = None
+    escaped = False
+
+    while idx < length:
+        ch = css_text[idx]
+        if escaped:
+            out.append(ch)
+            escaped = False
+            idx += 1
+            continue
+        if ch == "\\":
+            out.append(ch)
+            escaped = True
+            idx += 1
+            continue
+        if in_quote is not None:
+            out.append(ch)
+            if ch == in_quote:
+                in_quote = None
+            idx += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            out.append(ch)
+            idx += 1
+            continue
+        if ch == "/" and idx + 1 < length and css_text[idx + 1] == "*":
+            end_idx = css_text.find("*/", idx + 2)
+            if end_idx == -1:
+                return None
+            out.append(" ")
+            idx = end_idx + 2
+            continue
+        out.append(ch)
+        idx += 1
+
+    if in_quote is not None or escaped:
+        return None
+    return "".join(out)
+
+
+def _scan_css_blocks(css_text: str) -> list[tuple[str, str, str | None]] | None:
+    """Scan comment-free CSS into top-level at-statements and balanced { ... } blocks."""
+    items: list[tuple[str, str, str | None]] = []
+    length = len(css_text)
+    idx = 0
+
+    while idx < length:
+        while idx < length and css_text[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+
+        start = idx
+        in_quote: str | None = None
+        escaped = False
+        paren_depth = 0
+        bracket_depth = 0
+        brace_open: int | None = None
+        stmt_end: int | None = None
+
+        while idx < length:
+            ch = css_text[idx]
+            if escaped:
+                escaped = False
+                idx += 1
+                continue
+            if ch == "\\":
+                escaped = True
+                idx += 1
+                continue
+            if in_quote is not None:
+                if ch == in_quote:
+                    in_quote = None
+                idx += 1
+                continue
+            if ch in ("'", '"'):
+                in_quote = ch
+                idx += 1
+                continue
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0:
+                    return None
+                paren_depth -= 1
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                if bracket_depth == 0:
+                    return None
+                bracket_depth -= 1
+            elif paren_depth == 0 and bracket_depth == 0:
+                if ch == ";":
+                    stmt_end = idx
+                    idx += 1
+                    break
+                if ch == "{":
+                    brace_open = idx
+                    idx += 1
+                    break
+                if ch == "}":
+                    return None
+            idx += 1
+
+        if in_quote is not None or escaped or paren_depth != 0 or bracket_depth != 0:
+            return None
+
+        if stmt_end is not None:
+            stmt = css_text[start : stmt_end + 1].strip()
+            if not stmt or stmt == ";":
+                continue
+            if not stmt.startswith("@"):
+                return None
+            items.append(("at_stmt", stmt, None))
+            continue
+
+        if brace_open is None:
+            # Trailing non-whitespace without ';' or '{' -> defer to cssutils recovery.
+            if css_text[start:].strip():
+                return None
+            break
+
+        header = css_text[start:brace_open].strip()
+        body_start = brace_open + 1
+        brace_depth = 1
+        in_quote = None
+        escaped = False
+
+        while idx < length and brace_depth > 0:
+            ch = css_text[idx]
+            if escaped:
+                escaped = False
+                idx += 1
+                continue
+            if ch == "\\":
+                escaped = True
+                idx += 1
+                continue
+            if in_quote is not None:
+                if ch == in_quote:
+                    in_quote = None
+                idx += 1
+                continue
+            if ch in ("'", '"'):
+                in_quote = ch
+                idx += 1
+                continue
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+                if brace_depth == 0:
+                    break
+            idx += 1
+
+        if brace_depth != 0 or in_quote is not None or escaped:
+            return None
+
+        body = css_text[body_start:idx]
+        idx += 1  # advance past closing '}'
+        if not header:
+            return None
+        items.append(("block", header, body))
+
+    return items
+
+
+def _split_at_keyword(header: str) -> tuple[str, str]:
+    """Split '@keyword rest...' into (lowercase_keyword, remainder)."""
+    stripped = header.strip()
+    if not stripped.startswith("@"):
+        return "", stripped
+    end = 1
+    while end < len(stripped) and not stripped[end].isspace() and stripped[end] not in "(":
+        end += 1
+    return stripped[:end].lower(), stripped[end:].strip()
+
+
+def _collect_declared_font_families_from_blocks(
+    blocks: Sequence[tuple[str, str, str | None]],
+) -> frozenset[str]:
+    families: set[str] = set()
+    for kind, header, body in blocks:
+        if kind != "block" or body is None:
+            continue
+        kw, _ = _split_at_keyword(header)
+        if kw == "@font-face":
+            decl = _CSS_PARSER.parseStyle(body)
+            raw_family = decl.getPropertyValue("font-family")
+            if raw_family:
+                for tok in _parse_font_family_tokens(str(raw_family)):
+                    families.add(tok.lower())
+    return frozenset(families)
+
+
+def _sanitize_scanned_blocks(
+    blocks: Sequence[tuple[str, str, str | None]],
+    options: CssOptions,
+    *,
+    usage: DocumentUsage | None,
+    kept_font_families: frozenset[str],
+    result: CssCleanResult,
+) -> tuple[list[str], bool] | None:
+    """Sanitize scanned CSS blocks, skipping unused rules without cssutils parsing overhead."""
+    out_rules: list[str] = []
+    has_meaningful = False
+
+    for kind, header, body in blocks:
+        if kind == "at_stmt":
+            kw, _ = _split_at_keyword(header)
+            if kw == "@charset":
+                continue
+            if kw in {"@namespace", "@import"}:
+                mini_sheet = _CSS_PARSER.parseString(header)
+                if mini_sheet is None:
+                    return None
+                sub_rules, sub_meaningful = _sanitize_rule_list(
+                    mini_sheet.cssRules,
+                    options,
+                    usage=usage,
+                    kept_font_families=kept_font_families,
+                    result=result,
+                )
+                out_rules.extend(sub_rules)
+                if sub_meaningful:
+                    has_meaningful = True
+            continue
+
+        assert body is not None
+        if header.startswith("@"):
+            kw, rest = _split_at_keyword(header)
+            if kw == "@font-face":
+                if options.remove_embedded_fonts:
+                    result.font_face_removed += 1
+                    result.rules_pruned += 1
+                    continue
+                decl = _CSS_PARSER.parseStyle(body)
+                decls: list[str] = []
+                for prop_obj in decl.getProperties(all=True):
+                    pname = str(prop_obj.name).strip().lower()
+                    pval = " ".join(str(prop_obj.value).strip().split())
+                    if pname and pval:
+                        decls.append(f"{pname}:{pval}")
+                if decls:
+                    out_rules.append(f"@font-face{{{';'.join(decls)}}}")
+                    has_meaningful = True
+                else:
+                    result.rules_pruned += 1
+                continue
+
+            if kw == "@media":
+                inner_blocks = _scan_css_blocks(body)
+                if inner_blocks is None:
+                    return None
+                inner_res = _sanitize_scanned_blocks(
+                    inner_blocks,
+                    options,
+                    usage=usage,
+                    kept_font_families=kept_font_families,
+                    result=result,
+                )
+                if inner_res is None:
+                    return None
+                inner_rules, inner_meaningful = inner_res
+                if not inner_meaningful or not inner_rules:
+                    result.rules_pruned += 1
+                    continue
+                media_text = " ".join(rest.split())
+                out_rules.append(f"@media {media_text}{{{''.join(inner_rules)}}}")
+                has_meaningful = True
+                continue
+
+            if kw == "@page":
+                kept_decls, prop_pruned = _sanitize_raw_declaration(
+                    body,
+                    options,
+                    is_code_context=False,
+                    preserve_width=False,
+                    is_body_text_context=False,
+                    kept_font_families=kept_font_families,
+                )
+                result.properties_pruned += prop_pruned
+                if not kept_decls:
+                    result.rules_pruned += 1
+                    continue
+                sel_text = " ".join(rest.split())
+                prefix = f"@page {sel_text}" if sel_text else "@page"
+                out_rules.append(f"{prefix}{{{';'.join(kept_decls)}}}")
+                has_meaningful = True
+                continue
+
+            # Other at-rules (@keyframes, @supports, etc.) are dropped as in _sanitize_rule_list.
+            continue
+
+        # Standard style rule: filter unused selectors BEFORE parsing declarations.
+        raw_selectors = _split_top_level_commas(header)
+        if not raw_selectors:
+            return None
+        if options.remove_unused_css and usage is not None:
+            kept_selectors = [sel for sel in raw_selectors if _selector_matches_usage(sel, usage)]
+        else:
+            kept_selectors = raw_selectors
+
+        if not kept_selectors:
+            result.rules_pruned += 1
+            continue
+
+        is_code, preserve_width, is_body_text = _selector_context(kept_selectors)
+        kept_decls, prop_pruned = _sanitize_raw_declaration(
+            body,
+            options,
+            is_code_context=is_code,
+            preserve_width=preserve_width,
+            is_body_text_context=is_body_text,
+            kept_font_families=kept_font_families,
+        )
+        result.properties_pruned += prop_pruned
+        if not kept_decls:
+            result.rules_pruned += 1
+            continue
+
+        selector_out = ",".join(" ".join(sel.split()) for sel in kept_selectors)
+        out_rules.append(f"{selector_out}{{{';'.join(kept_decls)}}}")
+        has_meaningful = True
+
+    return out_rules, has_meaningful
+
+
 def collect_declared_font_families(css_texts: Sequence[str]) -> frozenset[str]:
     """Collect lowercased font-family names declared by @font-face rules across CSS texts."""
-    parser = _make_css_parser()
     families: set[str] = set()
     for css_text in css_texts:
-        if not css_text or not css_text.strip():
+        if not css_text or "@font-face" not in css_text.lower():
             continue
-        sheet = parser.parseString(css_text)
+        sheet = _CSS_PARSER.parseString(css_text)
         if sheet is not None:
             families.update(_collect_declared_font_families(sheet))
     return frozenset(families)
@@ -983,19 +1389,47 @@ def sanitize_stylesheet(
     if not css_text or not css_text.strip():
         return result
 
-    parser = _make_css_parser()
-    sheet = parser.parseString(css_text)
+    extra_families = (
+        frozenset(f.strip().lower() for f in declared_font_families if f.strip())
+        if not options.remove_embedded_fonts and declared_font_families is not None
+        else frozenset()
+    )
+
+    # Fast-path: scan top-level CSS blocks to skip unused rules and @font-face parsing overhead.
+    comment_free = _strip_css_comments(css_text)
+    blocks = _scan_css_blocks(comment_free) if comment_free is not None else None
+    if blocks is not None:
+        kept_font_families: frozenset[str] = (
+            frozenset()
+            if options.remove_embedded_fonts
+            else _collect_declared_font_families_from_blocks(blocks) | extra_families
+        )
+        fast_result = CssCleanResult()
+        scanned_out = _sanitize_scanned_blocks(
+            blocks,
+            options,
+            usage=usage,
+            kept_font_families=kept_font_families,
+            result=fast_result,
+        )
+        if scanned_out is not None:
+            out_rules, has_meaningful = scanned_out
+            if not has_meaningful or not out_rules:
+                fast_result.css_text = ""
+                fast_result.is_empty = True
+                return fast_result
+            fast_result.css_text = "\n".join(out_rules) + "\n"
+            fast_result.is_empty = False
+            return fast_result
+
+    # Conservative fallback to full cssutils parseString for malformed/unbalanced CSS.
+    sheet = _CSS_PARSER.parseString(css_text)
     if sheet is None:
         return result
 
     if options.remove_embedded_fonts:
-        kept_font_families: frozenset[str] = frozenset()
+        kept_font_families = frozenset()
     else:
-        extra_families = (
-            frozenset(f.strip().lower() for f in declared_font_families if f.strip())
-            if declared_font_families is not None
-            else frozenset()
-        )
         kept_font_families = _collect_declared_font_families(sheet) | extra_families
 
     out_rules, has_meaningful = _sanitize_rule_list(
@@ -1021,31 +1455,42 @@ def sanitize_inline_styles(
     *,
     usage: DocumentUsage | None = None,
     declared_font_families: Collection[str] | None = None,
+    style_cache: InlineStyleCache | None = None,
 ) -> InlineStyleCleanResult:
     """Sanitize inline style="..." attributes and embedded <style> blocks in-place."""
     result = InlineStyleCleanResult()
-    parser = _make_css_parser()
+
+    style_els: list[etree._Element] = [
+        el
+        for el in doc.iter()
+        if isinstance(el.tag, str)
+        and el.getparent() is not None
+        and local_name(el.tag).lower() == "style"
+    ]
 
     if options.remove_embedded_fonts:
         kept_families: frozenset[str] = frozenset()
+        active_cache: InlineStyleCache = style_cache if style_cache is not None else {}
     else:
-        doc_style_texts = [
-            "".join(el.itertext())
-            for el in doc.iter()
-            if isinstance(el.tag, str) and local_name(el.tag).lower() == "style"
-        ]
         extra_families = (
             frozenset(f.strip().lower() for f in declared_font_families if f.strip())
             if declared_font_families is not None
             else frozenset()
         )
-        kept_families = extra_families | collect_declared_font_families(doc_style_texts)
+        local_families = (
+            collect_declared_font_families(["".join(el.itertext()) for el in style_els])
+            if style_els
+            else frozenset()
+        )
+        kept_families = extra_families | local_families
+        # Share the caller's cross-document cache only when this doc adds no local @font-face.
+        active_cache = (
+            style_cache if style_cache is not None and local_families <= extra_families else {}
+        )
 
     # 1. Embedded <style> elements inside XHTML.
-    for el in list(doc.iter()):
-        if not isinstance(el.tag, str) or el.getparent() is None:
-            continue
-        if local_name(el.tag).lower() != "style":
+    for el in style_els:
+        if el.getparent() is None:
             continue
         raw_css = el.text or ""
         css_res = sanitize_stylesheet(
@@ -1078,21 +1523,32 @@ def sanitize_inline_styles(
             continue
 
         tag = local_name(el.tag).lower()
-        decl = parser.parseStyle(raw_style)
-        kept_decls, prop_pruned = _sanitize_style_declaration(
-            decl,
-            options,
-            is_code_context=tag in CODE_TAGS,
-            preserve_width=tag in PRESERVE_WIDTH_TAGS,
-            is_body_text_context=tag in BODY_TEXT_TAGS,
-            kept_font_families=kept_families,
-        )
+        is_code = tag in CODE_TAGS
+        preserve_width = tag in PRESERVE_WIDTH_TAGS
+        is_body_text = tag in BODY_TEXT_TAGS
+        cache_key = (raw_style, is_code, preserve_width, is_body_text)
+
+        cached = active_cache.get(cache_key)
+        if cached is not None:
+            out_style, prop_pruned = cached
+        else:
+            kept_decls, prop_pruned = _sanitize_raw_declaration(
+                raw_style,
+                options,
+                is_code_context=is_code,
+                preserve_width=preserve_width,
+                is_body_text_context=is_body_text,
+                kept_font_families=kept_families,
+            )
+            out_style = ";".join(kept_decls) if kept_decls else None
+            active_cache[cache_key] = (out_style, prop_pruned)
+
         result.properties_pruned += prop_pruned
-        if not kept_decls:
+        if out_style is None:
             del el.attrib["style"]
             result.attrs_removed += 1
-        else:
-            el.set("style", ";".join(kept_decls))
+        elif out_style != raw_style:
+            el.set("style", out_style)
 
     return result
 
@@ -1210,6 +1666,7 @@ __all__ = [
     "CssCleanResult",
     "DocumentUsage",
     "FontPruneResult",
+    "InlineStyleCache",
     "InlineStyleCleanResult",
     "collect_declared_font_families",
     "collect_document_usage",

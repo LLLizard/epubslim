@@ -13,6 +13,7 @@ from tests.testkit.assertions import (
     assert_toc_targets_resolve,
     assert_valid_epub_zip,
     assert_valid_xhtml_documents,
+    get_flattened_image_data,
 )
 from tests.testkit.builder import (
     DETERMINISTIC_ZIP_DATE,
@@ -78,6 +79,7 @@ __all__ = [
     "build_rtl_epub",
     "build_xxe_epub",
     "build_zip_slip_epub",
+    "get_flattened_image_data",
     "make_jpeg_bytes",
     "make_png_bytes",
     "make_spread_jpeg_bytes",

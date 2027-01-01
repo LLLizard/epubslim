@@ -22,6 +22,7 @@ from tests.testkit import (
     assert_valid_xhtml_documents,
     build_epub_bytes,
     build_font_obfuscation_epub,
+    get_flattened_image_data,
 )
 
 from epubslim.core.contracts import (
@@ -258,7 +259,7 @@ def test_pipeline_image_modes_fastpath_svg_unwrap_and_orphans(tmp_path: Path) ->
         with Image.open(io.BytesIO(zf.read("OEBPS/images/diagram.png"))) as d_out:
             assert d_out.format == "PNG"
             assert d_out.mode == "P"
-            assert set(d_out.convert("L").getdata()).issubset({0, 85, 170, 255})
+            assert set(get_flattened_image_data(d_out.convert("L"))).issubset({0, 85, 170, 255})
         assert_jpeg_is_baseline_sof0(zf.read("OEBPS/images/photo.jpg"))
 
     # 3. dithered_4level: ALL images become lossless 4-level indexed PNG (never JPEG).
@@ -279,7 +280,7 @@ def test_pipeline_image_modes_fastpath_svg_unwrap_and_orphans(tmp_path: Path) ->
             with Image.open(io.BytesIO(zf.read(img_name))) as p_img:
                 assert p_img.format == "PNG"
                 assert p_img.mode == "P"
-                assert set(p_img.convert("L").getdata()).issubset({0, 85, 170, 255})
+                assert set(get_flattened_image_data(p_img.convert("L"))).issubset({0, 85, 170, 255})
 
     # 4. color_jpeg on X3: RGB baseline JPEG within 528x792 bounds.
     out_color = tmp_path / "color_x3.epub"

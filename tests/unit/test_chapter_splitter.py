@@ -300,3 +300,40 @@ def test_update_opf_and_rewrite_cross_file_and_intra_chapter_fragments() -> None
         "text/ch01_p01.xhtml",
         f"{late_chunk.removeprefix('OEBPS/')}#late",
     ]
+
+
+def test_split_xhtml_chapter_fast_path_under_budget_and_exact_split() -> None:
+    # 1. Chapter well under budget with empty non-void tags (<div/>, <p/>) must not mutate or split.
+    small_source = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<html xmlns="http://www.w3.org/1999/xhtml">\n'
+        b"  <head><title>Small</title></head>\n"
+        b"  <body>\n"
+        b"    <div/>\n"
+        b"    <p>Short paragraph.</p>\n"
+        b"  </body>\n"
+        b"</html>\n"
+    )
+    small_doc = parse_xhtml(small_source, repair=True)
+    body = small_doc.find("{http://www.w3.org/1999/xhtml}body")
+    assert body is not None and body.text is not None
+    assert split_xhtml_chapter(small_doc, "OEBPS/text/small.xhtml", max_kb=10, minify=True) is None
+    assert body.text is not None  # untouched by fast-path check
+
+    # 2. Chapter near 1 KB boundary with many empty <div/> tags whose expansion pushes over 1 KB.
+    body_pad = "x" * 780
+    empty_divs = "<div/>" * 40  # +200 bytes when expanded to <div></div>
+    borderline_doc = parse_xhtml(
+        f'<?xml version="1.0" encoding="UTF-8"?>'
+        f'<html xmlns="http://www.w3.org/1999/xhtml">'
+        f"<head><title>Border</title></head>"
+        f"<body><p>{body_pad}</p>{empty_divs}<p>Tail</p></body></html>"
+    )
+    assert len(serialize_xhtml(borderline_doc, minify=True)) > 1024
+    border_res = split_xhtml_chapter(
+        borderline_doc, "OEBPS/text/border.xhtml", max_kb=1, minify=True
+    )
+    assert border_res is not None
+    assert len(border_res.chunks) >= 2
+    for chunk in border_res.chunks:
+        assert len(serialize_xhtml(chunk.doc, minify=True)) <= int(1024 * HARD_CAP_RATIO)

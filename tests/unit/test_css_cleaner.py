@@ -7,6 +7,7 @@ import pytest
 from epubslim.core.contracts import CssOptions
 from epubslim.core.css_cleaner import (
     DocumentUsage,
+    InlineStyleCache,
     collect_declared_font_families,
     collect_document_usage,
     prune_opf_fonts,
@@ -356,3 +357,86 @@ def test_sanitize_inline_styles_clears_emptied_style_when_prune_disabled() -> No
     out = serialize_xhtml(doc, minify=True).decode("utf-8")
     assert "bg.jpg" not in out
     assert "background-image" not in out
+
+
+def test_css_fast_path_matches_cssutils_on_edge_cases() -> None:
+    usage = DocumentUsage(
+        tags=frozenset({"html", "body", "p", "code", "img", "span"}),
+        classes=frozenset({"keep", "note"}),
+    )
+    css = (
+        '/* header comment with { fake: "};" } */\n'
+        '@import "extra.css";\n'
+        '@font-face { font-family: "CustomBook"; src: url("f.ttf"); }\n'
+        ".unused-1 { color: red; width: 999px; content: '{brace}'; }\n"
+        ".keep {\n"
+        "  color: #222 !important;\n"
+        "  text-align: center !important;\n"
+        '  content: "hello; {world}";\n'
+        "  margin: 10px 40px;\n"
+        "}\n"
+        "code { font-family: 'CustomBook', monospace; font-size: 0.9em; }\n"
+        "img { width: 300px; color: red; }\n"
+        "@media screen and (min-width: 300px) {\n"
+        "  .note { font-style: italic; background: #fff; }\n"
+        "  .dead-media { font-weight: bold; }\n"
+        "}\n"
+        "@page { margin: 2em 4em; color: #000; }\n"
+    )
+    res = sanitize_stylesheet(css, CssOptions(), usage=usage)
+    assert res.is_empty is False
+    assert res.font_face_removed == 1
+    assert ".unused-1" not in res.css_text
+    assert ".dead-media" not in res.css_text
+    assert '@import "extra.css";' in res.css_text
+    assert "text-align:center !important" in res.css_text
+    assert "margin:10px 15px" in res.css_text
+    assert "code{font-family:monospace;font-size:0.9em}" in res.css_text
+    assert "img{width:300px}" in res.css_text
+    assert "@media screen and (min-width: 300px){.note{font-style:italic}}" in res.css_text
+    assert "@page{margin:2em 1.5em}" in res.css_text
+
+    # Unbalanced brace falls back cleanly to cssutils without crashing.
+    malformed = ".keep { font-style: italic; color: #111; } .broken { color: red"
+    fallback_res = sanitize_stylesheet(malformed, CssOptions(), usage=usage)
+    assert ".keep{font-style:italic}" in fallback_res.css_text
+
+    # Shared inline cache must isolate tag contexts (p vs code vs img) and local @font-face docs.
+    shared_cache: InlineStyleCache = {}
+    doc1 = parse_xhtml(
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>C1</title></head><body>'
+        b'<p style="width: 300px; font-style: italic;">A</p>'
+        b'<img src="a.jpg" alt="a" style="width: 300px; font-style: italic;"/>'
+        b'<code style="font-family: MyFont; font-weight: bold;">x</code>'
+        b'<p style="font-family: MyFont; font-weight: bold;">y</p>'
+        b'<p style="width: 300px; font-style: italic;">A2</p>'
+        b"</body></html>"
+    )
+    res1 = sanitize_inline_styles(doc1, CssOptions(), style_cache=shared_cache)
+    assert res1.properties_pruned >= 3
+    out1 = serialize_xhtml(doc1, minify=True).decode("utf-8")
+    assert '<p style="font-style:italic">A</p>' in out1
+    assert '<p style="font-style:italic">A2</p>' in out1
+    assert 'style="width:300px;font-style:italic"' in out1
+    assert '<code style="font-family:monospace;font-weight:bold">x</code>' in out1
+    assert '<p style="font-weight:bold">y</p>' in out1
+
+    # Local @font-face in doc2 must not poison shared_cache for doc3 when keep-fonts is active.
+    doc2 = parse_xhtml(
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>C2</title>'
+        b'<style>@font-face { font-family: "OnlyDoc2"; src: url("d2.ttf"); }</style>'
+        b"</head><body>"
+        b'<p style="font-family: OnlyDoc2, serif;">Keep in doc2</p>'
+        b"</body></html>"
+    )
+    doc3 = parse_xhtml(
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>C3</title></head><body>'
+        b'<p style="font-family: OnlyDoc2, serif;">Strip in doc3</p>'
+        b"</body></html>"
+    )
+    keep_opts = CssOptions(remove_embedded_fonts=False)
+    shared_keep_cache: InlineStyleCache = {}
+    sanitize_inline_styles(doc2, keep_opts, style_cache=shared_keep_cache)
+    sanitize_inline_styles(doc3, keep_opts, style_cache=shared_keep_cache)
+    assert "OnlyDoc2" in serialize_xhtml(doc2, minify=True).decode("utf-8")
+    assert "OnlyDoc2" not in serialize_xhtml(doc3, minify=True).decode("utf-8")

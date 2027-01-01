@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw
 from tests.testkit import (
     assert_image_dimensions_within,
     assert_jpeg_is_baseline_sof0,
+    get_flattened_image_data,
     make_spread_jpeg_bytes,
 )
 
@@ -213,7 +214,7 @@ def test_indexed_png_auto_classifies_lineart_vs_photo() -> None:
     with Image.open(io.BytesIO(res_diag.data)) as out_diag:
         assert out_diag.format == "PNG"
         assert out_diag.mode == "P"
-        unique_l = set(out_diag.convert("L").getdata())
+        unique_l = set(get_flattened_image_data(out_diag.convert("L")))
         assert unique_l.issubset(set(profile.gray_levels))
 
     # Smooth photographic gradient -> classified False -> continuous 8-bit grayscale baseline JPEG.
@@ -248,7 +249,7 @@ def test_dithered_4level_outputs_lossless_indexed_png_only() -> None:
     with Image.open(io.BytesIO(res.data)) as out_img:
         assert out_img.format == "PNG"
         assert out_img.mode == "P"
-        gray_values = set(out_img.convert("L").getdata())
+        gray_values = set(get_flattened_image_data(out_img.convert("L")))
         assert gray_values.issubset({0, 85, 170, 255})
         assert len(gray_values) == 4
 
@@ -720,3 +721,81 @@ def test_collect_opf_manifest_paths_and_document_asset_refs() -> None:
             "OEBPS/text/ch02.xhtml",
         }
     )
+
+
+def test_grayscale_resize_converts_before_thumbnail_without_quality_loss() -> None:
+    profile = get_device_profile(DeviceId.X4_CLASSIC)
+
+    # Oversized RGBA image with alpha border and colored center -> composited on white,
+    # converted to 8-bit grayscale L, downscaled to exact 480x800 aspect, baseline SOF0.
+    rgba = Image.new("RGBA", (1200, 1800), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(rgba)
+    draw.rectangle((100, 150, 1100, 1650), fill=(40, 120, 200, 255))
+    buf = io.BytesIO()
+    rgba.save(buf, format="PNG")
+
+    res = process_image_bytes(
+        buf.getvalue(),
+        ImageOptions(mode=ImageMode.GRAYSCALE_JPEG, contrast_boost=True),
+        profile,
+    )
+    assert res.skipped is False
+    assert (res.width, res.height) == (480, 720)
+    assert_jpeg_is_baseline_sof0(res.data)
+    assert_image_dimensions_within(res.data, profile.width, profile.height)
+    with Image.open(io.BytesIO(res.data)) as out_img:
+        assert out_img.mode == "L"
+        assert out_img.getpixel((2, 2)) >= 250
+        assert out_img.getpixel((240, 360)) < 180
+
+    # EXIF orientation=6 (90 deg CW) must still be transposed accurately.
+    exif = Image.Exif()
+    exif[274] = 6
+    rot_src = Image.new("RGB", (900, 300), (180, 180, 180))
+    rot_buf = io.BytesIO()
+    rot_src.save(rot_buf, format="JPEG", quality=90, exif=exif.tobytes())
+    res_rot = process_image_bytes(
+        rot_buf.getvalue(),
+        ImageOptions(mode=ImageMode.GRAYSCALE_JPEG, skip_small_baseline_jpeg=False),
+        profile,
+    )
+    # Transposed 300x900 downscaled to fit height 800 -> portrait (width < height).
+    assert res_rot.height == 800
+    assert res_rot.width < res_rot.height
+    assert_jpeg_is_baseline_sof0(res_rot.data)
+
+    # Small grayscale PNG (no upscale, orientation=1 fast-path without exif_transpose copy).
+    small_l = Image.new("L", (200, 150), 110)
+    small_buf = io.BytesIO()
+    small_l.save(small_buf, format="PNG")
+    res_small = process_image_bytes(
+        small_buf.getvalue(),
+        ImageOptions(mode=ImageMode.GRAYSCALE_JPEG),
+        profile,
+    )
+    assert (res_small.width, res_small.height) == (200, 150)
+    assert_jpeg_is_baseline_sof0(res_small.data)
+
+
+def test_get_flattened_image_data_supports_pillow_10_to_14() -> None:
+    # Real Pillow image returns flattened luminance values on both Pillow 10-12 and 12.1+/14.
+    img = Image.new("L", (2, 2))
+    img.putdata([0, 85, 170, 255])
+    assert list(get_flattened_image_data(img)) == [0, 85, 170, 255]
+
+    # When Pillow 12.1+/14 exposes get_flattened_data(), it must be preferred over getdata().
+    class _Pillow14StyleImage:
+        def get_flattened_data(self) -> list[int]:
+            return [0, 85, 170, 255]
+
+        def getdata(self) -> list[int]:
+            raise AssertionError("Deprecated getdata() must not be called when new API exists")
+
+    assert list(get_flattened_image_data(_Pillow14StyleImage())) == [0, 85, 170, 255]
+
+    # When running on Pillow 10-12.0 without get_flattened_data(), fallback to getdata().
+    class _Pillow11StyleImage:
+        def getdata(self) -> list[int]:
+            return [10, 20]
+
+    assert list(get_flattened_image_data(_Pillow11StyleImage())) == [10, 20]

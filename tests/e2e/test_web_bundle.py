@@ -205,6 +205,11 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
     assert "cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/" in worker_src
     assert "cssutils-2.11.1-py3-none-any.whl" in worker_src
     assert "more-itertools" in worker_src
+    load_pkg_match = re.search(r"py\.loadPackage\(\[([^\]]+)\]\)", worker_src)
+    assert load_pkg_match is not None, "Expected py.loadPackage([...]) in static/worker.js"
+    assert '"more-itertools"' in load_pkg_match.group(1)
+    assert "callKwargs([wheelUrl], { deps: false })" in worker_src
+    assert 'micropip.install(["more-itertools"' not in worker_src
     assert "py.FS.mkdirTree" in worker_src
     assert "../py/manifest.json" in worker_src
     assert "epubslim.web.api" in worker_src
@@ -292,6 +297,13 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
         assert "sessionStorage" not in js_src, f"Unexpected sessionStorage usage in {js_name}"
     assert 'export const DEFAULT_LANG = "en";' in i18n_src
     assert re.search(r"lang:\s*DEFAULT_LANG", app_src)
+
+    # Verify batch runs validate options once up front instead of duplicating RPCs per book.
+    batch_fn_start = app_src.index("async function optimizeAllBooks()")
+    batch_fn_src = app_src[batch_fn_start : batch_fn_start + 1500]
+    assert "const baseParams = buildParamsFromControls();" in batch_fn_src
+    assert "await validateCurrentOptions(baseParams);" in batch_fn_src
+    assert "await optimizeSingleBook(book, { skipValidation: true, baseParams });" in batch_fn_src
 
     # Verify worker crash handling rejects pending RPC promises, #text-suboptions inputs disable
     # natively for keyboard users, and #dropzone avoids nested role="button" around #btn-browse.

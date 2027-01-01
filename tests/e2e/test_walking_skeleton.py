@@ -19,11 +19,13 @@ from tests.testkit import (
     assert_toc_targets_resolve,
     assert_valid_epub_zip,
     assert_valid_xhtml_documents,
+    build_complex_css_tables_footnotes_epub,
     build_drm_epub,
     build_font_obfuscation_epub,
     build_kepub_epub,
     build_minimal_epub2,
     build_minimal_epub3,
+    build_oversized_chapter_epub,
     build_xxe_epub,
     build_zip_slip_epub,
 )
@@ -537,3 +539,59 @@ def test_verify_runner_full_no_duplicate_pytest_and_no_stale_fallbacks(
         assert verify_mod._execute_step(missing_full["full test suite"]).passed is False
     finally:
         sys.modules.pop(spec.name, None)
+
+
+def test_single_open_extract_and_inventory_preserves_zip_slip_and_determinism(
+    tmp_path: Path,
+) -> None:
+    # 1. Zip-slip and DRM guards remain enforced under single-open extraction.
+    evil_zip = tmp_path / "zip_slip.epub"
+    evil_zip.write_bytes(build_zip_slip_epub())
+    evil_out = tmp_path / "zip_slip_out.epub"
+    evil_report = process_epub(evil_zip, evil_out, ProcessingOptions())
+    assert evil_report.success is False
+    assert evil_report.error_code is ErrorCode.UNSAFE_ARCHIVE_PATH
+    assert not evil_out.exists()
+
+    drm_zip = tmp_path / "drm.epub"
+    drm_zip.write_bytes(build_drm_epub())
+    drm_out = tmp_path / "drm_out.epub"
+    drm_report = process_epub(drm_zip, drm_out, ProcessingOptions())
+    assert drm_report.success is False
+    assert drm_report.error_code is ErrorCode.DRM_PROTECTED
+    assert not drm_out.exists()
+
+    # 2. Complex CSS/fonts/tables + oversized chapter split produce bit-identical deterministic
+    #    outputs across consecutive runs using the in-memory work_files & css_contents pipeline.
+    for label, fixture_bytes, opts in (
+        (
+            "complex_css.epub",
+            build_complex_css_tables_footnotes_epub(),
+            ProcessingOptions(),
+        ),
+        (
+            "oversized_split.epub",
+            build_oversized_chapter_epub(),
+            ProcessingOptions(
+                structure=StructureOptions(split_large_chapters=True, chapter_max_kb=10),
+            ),
+        ),
+    ):
+        src = tmp_path / label
+        out_a = tmp_path / f"a_{label}"
+        out_b = tmp_path / f"b_{label}"
+        src.write_bytes(fixture_bytes)
+
+        rep_a = process_epub(src, out_a, opts)
+        rep_b = process_epub(src, out_b, opts)
+        assert rep_a.success is True, rep_a.error_message
+        assert rep_b.success is True, rep_b.error_message
+        assert rep_a.to_dict() == rep_b.to_dict()
+
+        bytes_a = out_a.read_bytes()
+        bytes_b = out_b.read_bytes()
+        assert bytes_a == bytes_b
+        assert_valid_epub_zip(bytes_a, require_stored_media=True)
+        assert_opf_manifest_and_spine_valid(bytes_a)
+        assert_valid_xhtml_documents(bytes_a)
+        assert_toc_targets_resolve(bytes_a)

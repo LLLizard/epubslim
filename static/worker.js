@@ -97,12 +97,17 @@ async function initializeRuntime() {
     pyodide = py;
 
     self.postMessage({ type: "boot_status", phase: "packages" });
-    await py.loadPackage(["lxml", "pillow", "micropip"]);
+    await py.loadPackage(["lxml", "pillow", "more-itertools", "micropip"]);
 
     const wheelUrl = new URL(VENDORED_CSSUTILS_WHEEL, self.location.href).href;
     const micropip = py.pyimport("micropip");
     try {
-      await micropip.install(["more-itertools", wheelUrl]);
+      const install = micropip.install;
+      try {
+        await install.callKwargs([wheelUrl], { deps: false });
+      } finally {
+        install.destroy();
+      }
     } finally {
       micropip.destroy();
     }

@@ -49,6 +49,7 @@ from epubslim.core.contracts import (
     ProgressEvent,
 )
 from epubslim.core.css_cleaner import (
+    InlineStyleCache,
     collect_declared_font_families,
     collect_document_usage,
     prune_opf_fonts,
@@ -128,7 +129,7 @@ from epubslim.engine.container import (
     locate_opf_path,
     locate_opf_path_in_zip,
     repackage_epub_atomic,
-    safe_extract_epub,
+    safe_extract_zip,
     validate_archive_member_path,
     validate_archive_safety,
 )
@@ -149,7 +150,7 @@ def _safe_xml_parser(*, recover: bool = True) -> etree.XMLParser:
 
 
 def _prune_extracted_script_media_xpgt(
-    work_dir: Path,
+    work_files: dict[str, Path],
     opf_rel: str,
     opf_root: etree._Element,
     *,
@@ -161,46 +162,40 @@ def _prune_extracted_script_media_xpgt(
         strip_scripts_and_media=strip_scripts_and_media,
         strip_adobe_xpgt=strip_adobe_xpgt,
     )
-    removed_files: set[Path] = set()
+    removed_arcs: set[str] = set()
     for href in prune_res.removed_hrefs:
         rel_posix = _resolve_opf_relative(opf_rel, href)
-        try:
-            target = validate_archive_member_path(rel_posix, work_dir)
-        except ContainerError:
-            continue
-        if target.is_file():
-            target.unlink()
-            removed_files.add(target)
+        target = work_files.pop(rel_posix, None)
+        if target is not None:
+            target.unlink(missing_ok=True)
+            removed_arcs.add(rel_posix)
 
     extra_removed = 0
-    for file_path in sorted(work_dir.rglob("*")):
-        if not file_path.is_file() or file_path in removed_files:
+    for arc_rel in sorted(work_files):
+        if arc_rel in removed_arcs:
             continue
+        file_path = work_files[arc_rel]
         ext = file_path.suffix.lower()
         if (strip_adobe_xpgt and ext == ".xpgt") or (
             strip_scripts_and_media and ext in SCRIPT_MEDIA_EXTS
         ):
-            file_path.unlink()
+            file_path.unlink(missing_ok=True)
+            del work_files[arc_rel]
             extra_removed += 1
 
     return prune_res.removed_count + extra_removed
 
 
-def _prune_encryption_xml_fonts(work_dir: Path, removed_arc_paths: set[str]) -> None:
-    default_enc = work_dir / "META-INF" / "encryption.xml"
-    if default_enc.is_file():
-        enc_path: Path | None = default_enc
-    else:
-        enc_path = next(
-            (
-                file_path
-                for file_path in sorted(work_dir.rglob("*"))
-                if file_path.is_file()
-                and file_path.relative_to(work_dir).as_posix().lower() == "meta-inf/encryption.xml"
-            ),
+def _prune_encryption_xml_fonts(work_files: dict[str, Path], removed_arc_paths: set[str]) -> None:
+    enc_arc: str | None = "META-INF/encryption.xml"
+    enc_path = work_files.get("META-INF/encryption.xml")
+    if enc_path is None:
+        enc_arc = next(
+            (arc for arc in sorted(work_files) if arc.lower() == "meta-inf/encryption.xml"),
             None,
         )
-    if enc_path is None:
+        enc_path = work_files.get(enc_arc) if enc_arc is not None else None
+    if enc_path is None or enc_arc is None:
         return
 
     try:
@@ -237,6 +232,7 @@ def _prune_encryption_xml_fonts(work_dir: Path, removed_arc_paths: set[str]) -> 
     remaining = [el for el in root.iter() if _local_name(el.tag) == "EncryptedData"]
     if not remaining:
         enc_path.unlink(missing_ok=True)
+        work_files.pop(enc_arc, None)
     else:
         enc_bytes: bytes = etree.tostring(
             root,
@@ -249,36 +245,33 @@ def _prune_encryption_xml_fonts(work_dir: Path, removed_arc_paths: set[str]) -> 
 
 
 def _prune_extracted_fonts(
-    work_dir: Path,
+    work_files: dict[str, Path],
     opf_rel: str,
     opf_root: etree._Element,
 ) -> int:
     prune_res = prune_opf_fonts(opf_root)
-    removed_files: set[Path] = set()
     removed_arc_paths: set[str] = set()
 
     for href in prune_res.removed_hrefs:
         rel_posix = _resolve_opf_relative(opf_rel, href)
         removed_arc_paths.add(rel_posix)
-        try:
-            target = validate_archive_member_path(rel_posix, work_dir)
-        except ContainerError:
-            continue
-        if target.is_file():
-            target.unlink()
-            removed_files.add(target)
+        target = work_files.pop(rel_posix, None)
+        if target is not None:
+            target.unlink(missing_ok=True)
 
     extra_removed = 0
-    for file_path in sorted(work_dir.rglob("*")):
-        if not file_path.is_file() or file_path in removed_files:
+    for arc_rel in sorted(work_files):
+        if arc_rel in removed_arc_paths:
             continue
+        file_path = work_files[arc_rel]
         if file_path.suffix.lower() in FONT_EXTS:
-            removed_arc_paths.add(file_path.relative_to(work_dir).as_posix())
-            file_path.unlink()
+            removed_arc_paths.add(arc_rel)
+            file_path.unlink(missing_ok=True)
+            del work_files[arc_rel]
             extra_removed += 1
 
     if removed_arc_paths or prune_res.removed_count > 0:
-        _prune_encryption_xml_fonts(work_dir, removed_arc_paths)
+        _prune_encryption_xml_fonts(work_files, removed_arc_paths)
 
     return prune_res.removed_count + extra_removed
 
@@ -370,6 +363,7 @@ def _allocate_opf_sibling_path(
 
 def _sync_and_repair_toc(
     work_dir: Path,
+    work_files: dict[str, Path],
     opf_rel: str,
     opf_root: etree._Element,
     final_docs: list[tuple[str, Path, etree._Element, str | None]],
@@ -473,11 +467,7 @@ def _sync_and_repair_toc(
     toc_lang = normalized_language or book_meta.language
     toc_dir = _detect_book_direction(opf_root, spine_docs_for_headings)
 
-    occupied_lower: set[str] = {
-        file_path.relative_to(work_dir).as_posix().lower()
-        for file_path in work_dir.rglob("*")
-        if file_path.is_file()
-    }
+    occupied_lower: set[str] = {arc.lower() for arc in work_files}
     occupied_lower.update(arc.lower() for arc, _, _, _ in final_docs)
 
     if opts.structure.sync_toc_epub2_and_epub3:
@@ -546,6 +536,7 @@ def _sync_and_repair_toc(
         )
         target_ncx_path.parent.mkdir(parents=True, exist_ok=True)
         target_ncx_path.write_bytes(ncx_bytes)
+        work_files[target_ncx_arc] = target_ncx_path
 
         # Render & stage nav.xhtml (serialized cleanly in final_docs write pass).
         rendered_nav_doc = render_nav_xhtml(
@@ -557,6 +548,7 @@ def _sync_and_repair_toc(
             existing_nav_doc=existing_nav_doc,
         )
         target_nav_path.parent.mkdir(parents=True, exist_ok=True)
+        work_files[target_nav_arc] = target_nav_path
         if existing_nav_idx is not None:
             orig_arc = final_docs[existing_nav_idx][3]
             final_docs[existing_nav_idx] = (
@@ -638,7 +630,7 @@ def _sync_and_repair_toc(
 
 
 def _find_existing_cover_arc_path(
-    work_dir: Path,
+    work_files: dict[str, Path],
     opf_rel: str,
     opf_root: etree._Element,
 ) -> str | None:
@@ -655,11 +647,7 @@ def _find_existing_cover_arc_path(
         if not href:
             return None
         rel_posix = _resolve_opf_relative(opf_rel, href)
-        try:
-            target = validate_archive_member_path(rel_posix, work_dir)
-        except ContainerError:
-            return None
-        if target.is_file():
+        if rel_posix in work_files:
             return rel_posix
         return None
     return None
@@ -708,11 +696,11 @@ def _allocate_cover_opf_href(
 
 
 def _collect_work_dir_image_assets(
-    work_dir: Path,
+    work_files: dict[str, Path],
     opf_rel: str,
     opf_root: etree._Element,
 ) -> tuple[dict[str, tuple[Path, bool]], set[str]]:
-    """Inventory all image assets declared in OPF manifest or present in work_dir."""
+    """Inventory all image assets declared in OPF manifest or present in work_files."""
     image_assets: dict[str, tuple[Path, bool]] = {}
     missing_manifest_images: set[str] = set()
 
@@ -729,21 +717,16 @@ def _collect_work_dir_image_assets(
         is_image = media_type.startswith("image/") or ext in IMAGE_ASSET_EXTS
         if not is_image:
             continue
-        try:
-            target = validate_archive_member_path(rel_posix, work_dir)
-        except ContainerError:
-            continue
-        if target.is_file():
+        target = work_files.get(rel_posix)
+        if target is not None:
             image_assets[rel_posix] = (target, not is_svg)
         else:
             missing_manifest_images.add(rel_posix)
 
-    for file_path in sorted(work_dir.rglob("*")):
-        if not file_path.is_file():
-            continue
-        arc_rel = file_path.relative_to(work_dir).as_posix()
+    for arc_rel in sorted(work_files):
         if is_os_junk_path(arc_rel) or arc_rel.lower().startswith("meta-inf/"):
             continue
+        file_path = work_files[arc_rel]
         ext = file_path.suffix.lower()
         if ext in IMAGE_ASSET_EXTS and arc_rel not in image_assets:
             image_assets[arc_rel] = (file_path, ext in RASTER_IMAGE_EXTS)
@@ -753,10 +736,11 @@ def _collect_work_dir_image_assets(
 
 def _process_images_and_covers(
     work_dir: Path,
+    work_files: dict[str, Path],
     opf_rel: str,
     opf_root: etree._Element,
     parsed_docs: list[tuple[str, Path, bool, bool, etree._Element]],
-    css_entries: list[tuple[str, str, Path]],
+    css_contents: dict[str, str],
     referenced_ids: set[str],
     opts: ProcessingOptions,
     cover_meta: BookMetadata,
@@ -769,7 +753,7 @@ def _process_images_and_covers(
         progress_callback, "process_images", 55, "Processing images, inline SVGs, and covers"
     )
     profile = get_device_profile(opts.device)
-    cover_arc_path = _find_existing_cover_arc_path(work_dir, opf_rel, opf_root)
+    cover_arc_path = _find_existing_cover_arc_path(work_files, opf_rel, opf_root)
 
     # 1. Unwrap single-image inline <svg> wrappers across all chapters & check vector SVGs.
     run_svg_unwrap = opts.images.rasterize_inline_svg or opts.images.mode is ImageMode.STRIP_ALL
@@ -785,7 +769,7 @@ def _process_images_and_covers(
 
     # 2. Inventory all image assets in OPF manifest and on disk.
     image_assets, missing_manifest_images = _collect_work_dir_image_assets(
-        work_dir, opf_rel, opf_root
+        work_files, opf_rel, opf_root
     )
 
     removed_arc_paths: set[str] = set()
@@ -805,6 +789,7 @@ def _process_images_and_covers(
                 continue
             disk_path, _ = image_assets[arc_path]
             disk_path.unlink(missing_ok=True)
+            work_files.pop(arc_path, None)
             removed_arc_paths.add(arc_path)
             stats.images_stripped += 1
         for missing_arc in sorted(missing_manifest_images):
@@ -813,11 +798,7 @@ def _process_images_and_covers(
             removed_arc_paths.add(missing_arc)
     elif opts.images.remove_orphan_images:
         xhtml_docs = [(rel_posix, doc) for rel_posix, _, _, _, doc in parsed_docs]
-        css_docs = [
-            (css_rel, css_path.read_text(encoding="utf-8", errors="replace"))
-            for _, css_rel, css_path in css_entries
-            if css_path.is_file()
-        ]
+        css_docs = list(css_contents.items())
         orphan_paths = find_orphan_image_paths(
             image_assets.keys(),
             xhtml_docs,
@@ -827,15 +808,12 @@ def _process_images_and_covers(
         for arc_path in orphan_paths:
             disk_path, _ = image_assets[arc_path]
             disk_path.unlink(missing_ok=True)
+            work_files.pop(arc_path, None)
             removed_arc_paths.add(arc_path)
             stats.orphan_images_removed += 1
 
     # 4. Track occupied archive paths for deterministic collision-free extension remapping.
-    occupied_lower: set[str] = {
-        file_path.relative_to(work_dir).as_posix().lower()
-        for file_path in work_dir.rglob("*")
-        if file_path.is_file()
-    }
+    occupied_lower: set[str] = {arc.lower() for arc in work_files}
 
     img_referenced_lower: set[str] = set()
     if opts.images.light_novel_mode and opts.images.mode is not ImageMode.STRIP_ALL:
@@ -896,6 +874,9 @@ def _process_images_and_covers(
                     part2_path.write_bytes(split_res.part2.data)
 
                     disk_path.unlink(missing_ok=True)
+                    work_files.pop(arc_path, None)
+                    work_files[part1_arc] = part1_path
+                    work_files[part2_arc] = part2_path
                     occupied_lower.discard(arc_path.lower())
 
                     split_opf_entries[arc_path] = (
@@ -933,6 +914,8 @@ def _process_images_and_covers(
         target_path.write_bytes(img_res.data)
         if target_arc != arc_path:
             disk_path.unlink(missing_ok=True)
+            work_files.pop(arc_path, None)
+            work_files[target_arc] = target_path
             occupied_lower.discard(arc_path.lower())
             occupied_lower.add(target_arc.lower())
             href_remap[arc_path] = target_arc
@@ -944,7 +927,7 @@ def _process_images_and_covers(
         stats.images_converted += 1
         processed_image_status[target_arc] = "converted"
 
-    # 5. Rewrite remapped and split hrefs across OPF, XHTML, and CSS.
+    # 5. Rewrite remapped and split hrefs across OPF, XHTML, and in-memory CSS.
     if split_opf_entries:
         register_split_images_in_opf(opf_root, opf_rel, split_opf_entries)
     if opf_remap or removed_arc_paths:
@@ -957,12 +940,10 @@ def _process_images_and_covers(
             rewrite_xhtml_image_hrefs(doc, rel_posix, href_remap)
     merged_css_remap = {**css_fallback_remap, **href_remap}
     if merged_css_remap:
-        for _, css_rel, css_path in css_entries:
-            if css_path.is_file():
-                raw_css = css_path.read_text(encoding="utf-8", errors="replace")
-                updated_css, changed = rewrite_css_image_hrefs(raw_css, css_rel, merged_css_remap)
-                if changed > 0:
-                    css_path.write_bytes(updated_css.encode("utf-8"))
+        for css_rel, raw_css in list(css_contents.items()):
+            updated_css, changed = rewrite_css_image_hrefs(raw_css, css_rel, merged_css_remap)
+            if changed > 0:
+                css_contents[css_rel] = updated_css
 
     # 6. Generate and register a missing cover (EPUB 2 + EPUB 3) when enabled.
     if cover_arc_path is None and opts.images.generate_missing_cover:
@@ -977,6 +958,7 @@ def _process_images_and_covers(
         )
         cover_target.parent.mkdir(parents=True, exist_ok=True)
         cover_target.write_bytes(cover_bytes)
+        work_files[cover_arc] = cover_target
         occupied_lower.add(cover_arc.lower())
         reg = register_cover_in_opf(opf_root, cover_opf_href, media_type="image/jpeg")
         stats.cover_generated = True
@@ -987,28 +969,24 @@ def _process_images_and_covers(
 
 
 def _prune_post_css_orphan_images(
-    work_dir: Path,
+    work_files: dict[str, Path],
     opf_rel: str,
     opf_root: etree._Element,
     parsed_docs: list[tuple[str, Path, bool, bool, etree._Element]],
-    css_entries: list[tuple[str, str, Path]],
+    css_contents: dict[str, str],
     processed_image_status: dict[str, str],
     stats: OptimizationStats,
 ) -> None:
     """Remove images that became unreferenced after Step 9 CSS / inline style sanitization."""
-    cover_arc_path = _find_existing_cover_arc_path(work_dir, opf_rel, opf_root)
+    cover_arc_path = _find_existing_cover_arc_path(work_files, opf_rel, opf_root)
     image_assets, missing_manifest_images = _collect_work_dir_image_assets(
-        work_dir, opf_rel, opf_root
+        work_files, opf_rel, opf_root
     )
     if not image_assets and not missing_manifest_images:
         return
 
     xhtml_docs = [(rel_posix, doc) for rel_posix, _, _, _, doc in parsed_docs]
-    remaining_css_docs = [
-        (css_rel, css_path.read_text(encoding="utf-8", errors="replace"))
-        for _, css_rel, css_path in css_entries
-        if css_path.is_file()
-    ]
+    remaining_css_docs = list(css_contents.items())
 
     orphan_paths = find_orphan_image_paths(
         image_assets.keys(),
@@ -1029,6 +1007,7 @@ def _prune_post_css_orphan_images(
     for arc_path in orphan_paths:
         disk_path, _ = image_assets[arc_path]
         disk_path.unlink(missing_ok=True)
+        work_files.pop(arc_path, None)
         prev_status = processed_image_status.get(arc_path) or status_lower.get(
             posixpath.normpath(arc_path).lower()
         )
@@ -1048,6 +1027,7 @@ def _prune_post_css_orphan_images(
 
 def _process_xhtml_documents(
     work_dir: Path,
+    work_files: dict[str, Path],
     opf_rel: str,
     opf_root: etree._Element,
     opts: ProcessingOptions,
@@ -1062,8 +1042,7 @@ def _process_xhtml_documents(
     xhtml_entries: list[tuple[str, Path, bool, bool]] = []
     seen_paths: set[str] = set()
     css_entries: list[tuple[str, str, Path]] = []
-    seen_css_paths: set[str] = set()
-    css_texts: list[str] = []
+    css_contents: dict[str, str] = {}
     ncx_entries: list[tuple[str, Path, etree._Element]] = []
     seen_ncx_paths: set[str] = set()
 
@@ -1076,11 +1055,8 @@ def _process_xhtml_documents(
         media_type = (el.get("media-type") or "").strip().lower()
         props = set((el.get("properties") or "").split())
         rel_posix = _resolve_opf_relative(opf_rel, href)
-        try:
-            target = validate_archive_member_path(rel_posix, work_dir)
-        except ContainerError:
-            continue
-        if not target.is_file():
+        target = work_files.get(rel_posix)
+        if target is None:
             continue
 
         _, ext = posixpath.splitext(rel_posix.lower())
@@ -1089,10 +1065,9 @@ def _process_xhtml_documents(
                 seen_paths.add(rel_posix)
                 xhtml_entries.append((rel_posix, target, "nav" in props, rel_posix in spine_paths))
         elif media_type == "text/css" or ext == ".css":
-            if rel_posix not in seen_css_paths:
-                seen_css_paths.add(rel_posix)
+            if rel_posix not in css_contents:
                 css_entries.append((href, rel_posix, target))
-                css_texts.append(target.read_text(encoding="utf-8", errors="replace"))
+                css_contents[rel_posix] = target.read_text(encoding="utf-8", errors="replace")
         elif (
             media_type == "application/x-dtbncx+xml" or ext == ".ncx"
         ) and rel_posix not in seen_ncx_paths:
@@ -1107,7 +1082,7 @@ def _process_xhtml_documents(
             except etree.XMLSyntaxError:
                 pass
 
-    used_css_classes = collect_css_classes(css_texts)
+    used_css_classes = collect_css_classes(list(css_contents.values()))
 
     parsed_docs: list[tuple[str, Path, bool, bool, etree._Element]] = []
     for rel_posix, target, is_nav, is_spine in xhtml_entries:
@@ -1161,10 +1136,11 @@ def _process_xhtml_documents(
     # Step 8: Process images, inline SVGs & covers (50-70%).
     processed_image_status = _process_images_and_covers(
         work_dir,
+        work_files,
         opf_rel,
         opf_root,
         parsed_docs,
-        css_entries,
+        css_contents,
         referenced_ids,
         opts,
         cover_meta,
@@ -1178,23 +1154,22 @@ def _process_xhtml_documents(
         progress_callback, "sanitize_css", 75, "Removing embedded fonts and sanitizing CSS"
     )
     if opts.css.remove_embedded_fonts:
-        stats.fonts_removed += _prune_extracted_fonts(work_dir, opf_rel, opf_root)
+        stats.fonts_removed += _prune_extracted_fonts(work_files, opf_rel, opf_root)
 
     usage = collect_document_usage([doc for _, _, _, _, doc in parsed_docs])
     empty_opf_hrefs: list[str] = []
     removed_css_paths: set[str] = set()
 
-    external_css_loaded: list[tuple[str, str, Path, str]] = [
-        (raw_href, rel_posix, css_target, css_target.read_text(encoding="utf-8", errors="replace"))
-        for raw_href, rel_posix, css_target in css_entries
-    ]
     shared_font_families: frozenset[str] = (
         frozenset()
         if opts.css.remove_embedded_fonts
-        else collect_declared_font_families([text for _, _, _, text in external_css_loaded])
+        else collect_declared_font_families(list(css_contents.values()))
     )
 
-    for raw_href, rel_posix, css_target, raw_css in external_css_loaded:
+    for raw_href, rel_posix, css_target in css_entries:
+        raw_css = css_contents.get(rel_posix)
+        if raw_css is None:
+            continue
         css_res = sanitize_stylesheet(
             raw_css,
             opts.css,
@@ -1205,15 +1180,19 @@ def _process_xhtml_documents(
         stats.css_properties_pruned += css_res.properties_pruned
         if css_res.is_empty and opts.css.prune_empty_stylesheets:
             css_target.unlink(missing_ok=True)
+            work_files.pop(rel_posix, None)
+            css_contents.pop(rel_posix, None)
             empty_opf_hrefs.append(raw_href)
             removed_css_paths.add(rel_posix)
             stats.css_files_pruned += 1
         else:
+            css_contents[rel_posix] = css_res.css_text
             css_target.write_bytes(css_res.css_text.encode("utf-8"))
 
     if empty_opf_hrefs:
         prune_opf_stylesheets(opf_root, empty_opf_hrefs)
 
+    shared_inline_cache: InlineStyleCache = {}
     for rel_posix, _, _, _, doc in parsed_docs:
         if removed_css_paths:
             prune_xhtml_stylesheet_links(doc, rel_posix, removed_css_paths)
@@ -1222,6 +1201,7 @@ def _process_xhtml_documents(
             opts.css,
             usage=usage,
             declared_font_families=shared_font_families,
+            style_cache=shared_inline_cache,
         )
         stats.css_properties_pruned += inline_res.properties_pruned
         stats.css_rules_pruned += inline_res.rules_pruned
@@ -1231,11 +1211,11 @@ def _process_xhtml_documents(
     # Prune images orphaned by Step 9 CSS / inline style sanitization (e.g. stripped backgrounds).
     if opts.images.remove_orphan_images and opts.images.mode is not ImageMode.STRIP_ALL:
         _prune_post_css_orphan_images(
-            work_dir,
+            work_files,
             opf_rel,
             opf_root,
             parsed_docs,
-            css_entries,
+            css_contents,
             processed_image_status,
             stats,
         )
@@ -1251,11 +1231,7 @@ def _process_xhtml_documents(
 
     if opts.structure.split_large_chapters:
         max_kb = effective_chapter_max_kb(opts)
-        occupied_paths: set[str] = {
-            file_path.relative_to(work_dir).as_posix()
-            for file_path in work_dir.rglob("*")
-            if file_path.is_file()
-        }
+        occupied_paths: set[str] = set(work_files.keys())
         for rel_posix, target, is_nav, is_spine, doc in parsed_docs:
             split_res: ChapterSplitResult | None = None
             if is_spine and not is_nav:
@@ -1273,10 +1249,12 @@ def _process_xhtml_documents(
             split_results.append(split_res)
             stats.chapters_split += 1
             target.unlink(missing_ok=True)
+            work_files.pop(rel_posix, None)
             occupied_paths.discard(rel_posix)
             for chunk in split_res.chunks:
                 chunk_target = validate_archive_member_path(chunk.arc_path, work_dir)
                 chunk_target.parent.mkdir(parents=True, exist_ok=True)
+                work_files[chunk.arc_path] = chunk_target
                 occupied_paths.add(chunk.arc_path)
                 final_docs.append(
                     (chunk.arc_path, chunk_target, chunk.doc, split_res.original_arc_path)
@@ -1319,6 +1297,7 @@ def _process_xhtml_documents(
     # Step 11: Repair broken TOC links & synchronize EPUB 2 (NCX) + EPUB 3 (NAV) (88-94%).
     _sync_and_repair_toc(
         work_dir,
+        work_files,
         opf_rel,
         opf_root,
         final_docs,
@@ -1334,16 +1313,12 @@ def _process_xhtml_documents(
     )
 
     for _, target, doc, _ in final_docs:
-        target.write_bytes(serialize_xhtml(doc, minify=opts.dom.minify_xhtml))
+        target.write_bytes(serialize_xhtml(doc, minify=opts.dom.minify_xhtml, in_place=True))
 
-    remaining_css_docs = [
-        (css_rel, css_path.read_text(encoding="utf-8", errors="replace"))
-        for _, css_rel, css_path in css_entries
-        if css_path.is_file()
-    ]
+    remaining_css_docs = list(css_contents.items())
     final_xhtml_docs = [(rel_posix, doc) for rel_posix, _, doc, _ in final_docs]
     final_ncx_docs = [
-        (ncx_rel, ncx_root) for ncx_rel, ncx_path, ncx_root in ncx_entries if ncx_path.is_file()
+        (ncx_rel, ncx_root) for ncx_rel, _, ncx_root in ncx_entries if ncx_rel in work_files
     ]
     return collect_document_asset_refs(final_xhtml_docs, remaining_css_docs, final_ncx_docs)
 
@@ -1654,23 +1629,10 @@ def process_epub(
                 original_size=original_size,
             )
 
-        # Step 1: Pre-flight validation & DRM check (0-10%).
+        # Step 1: Pre-flight validation & DRM check (0-10%), reusing the open ZIP for Step 2.
         _emit_progress(progress_callback, "preflight", 5, "Validating archive and checking DRM")
         try:
-            with zipfile.ZipFile(in_path, "r") as zf:
-                validate_archive_safety(
-                    zf,
-                    Path("epubslim-preflight-sandbox"),
-                    max_uncompressed_bytes=max_uncompressed_bytes,
-                    max_entries=max_entries,
-                )
-                if check_drm(zf):
-                    return OptimizationReport(
-                        success=False,
-                        error_code=ErrorCode.DRM_PROTECTED,
-                        error_message="EPUB is protected by DRM and cannot be processed",
-                        original_size=original_size,
-                    )
+            zf = zipfile.ZipFile(in_path, "r")
         except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error) as exc:
             return OptimizationReport(
                 success=False,
@@ -1681,22 +1643,45 @@ def process_epub(
 
         with tempfile.TemporaryDirectory(prefix="epubslim-work-") as tmp_dir_str:
             work_dir = Path(tmp_dir_str)
+            try:
+                with zf:
+                    validate_archive_safety(
+                        zf,
+                        work_dir,
+                        max_uncompressed_bytes=max_uncompressed_bytes,
+                        max_entries=max_entries,
+                    )
+                    if check_drm(zf):
+                        return OptimizationReport(
+                            success=False,
+                            error_code=ErrorCode.DRM_PROTECTED,
+                            error_message="EPUB is protected by DRM and cannot be processed",
+                            original_size=original_size,
+                        )
 
-            # Step 2: Safe member-by-member extraction (5-10%).
-            _emit_progress(progress_callback, "extract", 10, "Extracting EPUB container")
-            safe_extract_epub(
-                in_path,
-                work_dir,
-                max_uncompressed_bytes=max_uncompressed_bytes,
-                max_entries=max_entries,
-            )
+                    # Step 2: Safe member-by-member extraction from the already-open ZIP (5-10%).
+                    _emit_progress(progress_callback, "extract", 10, "Extracting EPUB container")
+                    work_files = safe_extract_zip(
+                        zf,
+                        work_dir,
+                        max_uncompressed_bytes=max_uncompressed_bytes,
+                        max_entries=max_entries,
+                        prevalidated=True,
+                    )
+            except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error) as exc:
+                return OptimizationReport(
+                    success=False,
+                    error_code=ErrorCode.CORRUPT_ARCHIVE,
+                    error_message=f"Invalid EPUB ZIP archive: {exc}",
+                    original_size=original_size,
+                )
 
             # Step 3: Parse OPF & extract original metadata BEFORE any stripping (10-15%).
             _emit_progress(
                 progress_callback, "parse_opf", 15, "Parsing OPF and extracting original metadata"
             )
-            opf_rel = locate_opf_path(work_dir)
-            opf_file = work_dir / Path(*opf_rel.split("/"))
+            opf_rel = locate_opf_path(work_dir, extracted_files=work_files)
+            opf_file = work_files[opf_rel]
             try:
                 opf_root = parse_opf(opf_file.read_bytes())
             except ValueError as exc:
@@ -1736,7 +1721,7 @@ def process_epub(
             )
             if opts.dom.strip_scripts_and_media or opts.dom.strip_adobe_xpgt:
                 stats.scripts_media_removed += _prune_extracted_script_media_xpgt(
-                    work_dir,
+                    work_files,
                     opf_rel,
                     opf_root,
                     strip_scripts_and_media=opts.dom.strip_scripts_and_media,
@@ -1753,6 +1738,7 @@ def process_epub(
             # Steps 6..11: XHTML/DOM, text, images/SVGs/covers, CSS/fonts, split & TOC (25-94%).
             referenced_asset_paths = _process_xhtml_documents(
                 work_dir,
+                work_files,
                 opf_rel,
                 opf_root,
                 opts,
@@ -1784,6 +1770,7 @@ def process_epub(
                     opts.structure.store_compressed_media_uncompressed
                 ),
                 allowed_arc_paths=allowed_arc_paths,
+                source_files=work_files,
             )
 
         optimized_size = out_path.stat().st_size

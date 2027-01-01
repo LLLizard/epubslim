@@ -57,6 +57,8 @@ _MOJIBAKE_3BYTE_RE: Final[re.Pattern[str]] = re.compile(
 
 # 2-byte UTF-8 European Latin sequences mis-decoded as CP1252/Latin-1 (lead bytes 0xC2..0xC5).
 _MOJIBAKE_2BYTE_RE: Final[re.Pattern[str]] = re.compile(rf"[ÂÃÄÅ][{_CONT_CHAR_CLASS}]")
+_MOJIBAKE_TRIGGER_CHARS: Final[tuple[str, ...]] = ("â", "Â", "Ã", "Ä", "Å")
+_MOJIBAKE_2BYTE_TRIGGER_CHARS: Final[tuple[str, ...]] = ("Â", "Ã", "Ä", "Å")
 
 # Continuation characters that are also common closing/typographic punctuation or NBSP in text.
 _AMBIGUOUS_PUNCT_CONT: Final[frozenset[str]] = frozenset(
@@ -78,9 +80,13 @@ _OCR_LIGATURES: Final[dict[str, str]] = {
 _OCR_LIGATURE_RE: Final[re.Pattern[str]] = re.compile("[\ufb00-\ufb06]")
 
 # Whitespace cleanup patterns (strictly preserving \u00a0 NBSP, \u3000 CJK space, ZWNJ/ZWJ, bidi).
+_WS_TRIGGER_RE: Final[re.Pattern[str]] = re.compile(
+    r"[\ufeff\x00-\x08\x0b\x0c\x0e-\x1f\x7f\r\t]|  "
+)
 _STRAY_CONTROL_RE: Final[re.Pattern[str]] = re.compile(r"[\ufeff\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _CRLF_RE: Final[re.Pattern[str]] = re.compile(r"\r\n?")
 _MULTI_SPACE_TAB_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]{2,}|\t")
+_PUNCT_TRIGGER_CHARS: Final[tuple[str, ...]] = (",", ";", ":", ".", "!", "?")
 
 # Opt-in typographic quote/dash/ellipsis/NBSP -> ASCII map (preserving CJK brackets).
 _QUOTE_ASCII_MAP: Final[dict[str, str]] = {
@@ -291,8 +297,9 @@ def _repair_mojibake_pass(text: str) -> tuple[str, int]:
         return decoded
 
     # Apply 3-byte sequences first so â€™ / â€” are not mis-scanned.
-    out = _MOJIBAKE_3BYTE_RE.sub(_sub_3byte, text)
-    out = _MOJIBAKE_2BYTE_RE.sub(_sub_2byte, out)
+    out = _MOJIBAKE_3BYTE_RE.sub(_sub_3byte, text) if "â" in text else text
+    if any(ch in out for ch in _MOJIBAKE_2BYTE_TRIGGER_CHARS):
+        out = _MOJIBAKE_2BYTE_RE.sub(_sub_2byte, out)
     return out, fixes
 
 
@@ -302,7 +309,9 @@ def repair_mojibake(text: str) -> tuple[str, int]:
     Runs up to two passes to cleanly fix double-encoded UTF-8 sequences while leaving valid UTF-8
     European, CJK, Cyrillic, Greek, Arabic, Hebrew, and Devanagari text completely untouched.
     """
-    if not text:
+    if not text or text.isascii():
+        return text, 0
+    if not any(ch in text for ch in _MOJIBAKE_TRIGGER_CHARS):
         return text, 0
 
     current = text
@@ -313,10 +322,14 @@ def repair_mojibake(text: str) -> tuple[str, int]:
             break
         current = updated
         total_fixes += count
+        if current.isascii() or not any(ch in current for ch in _MOJIBAKE_TRIGGER_CHARS):
+            break
     return current, total_fixes
 
 
 def _fix_ocr_ligatures(text: str) -> tuple[str, int]:
+    if text.isascii():
+        return text, 0
     fixes = 0
 
     def _sub(match: re.Match[str]) -> str:
@@ -328,6 +341,9 @@ def _fix_ocr_ligatures(text: str) -> tuple[str, int]:
 
 
 def _fix_whitespace(text: str) -> tuple[str, int]:
+    if _WS_TRIGGER_RE.search(text) is None:
+        return text, 0
+
     fixes = 0
     current = text
 
@@ -336,22 +352,24 @@ def _fix_whitespace(text: str) -> tuple[str, int]:
         fixes += n_ctrl
         current = cleaned
 
-    cleaned, n_crlf = _CRLF_RE.subn("\n", current)
-    if n_crlf:
-        fixes += n_crlf
-        current = cleaned
+    if "\r" in current:
+        cleaned, n_crlf = _CRLF_RE.subn("\n", current)
+        if n_crlf:
+            fixes += n_crlf
+            current = cleaned
 
-    cleaned, n_spaces = _MULTI_SPACE_TAB_RE.subn(" ", current)
-    if n_spaces:
-        fixes += n_spaces
-        current = cleaned
+    if "  " in current or "\t" in current:
+        cleaned, n_spaces = _MULTI_SPACE_TAB_RE.subn(" ", current)
+        if n_spaces:
+            fixes += n_spaces
+            current = cleaned
 
     return current, fixes
 
 
 def _fix_punctuation(text: str) -> tuple[str, int]:
     """Unicode-aware, CJK-safe opt-in punctuation spacing repair."""
-    if not text:
+    if not text or not any(ch in text for ch in _PUNCT_TRIGGER_CHARS):
         return text, 0
 
     protected: list[str] = []
@@ -399,6 +417,8 @@ def _fix_punctuation(text: str) -> tuple[str, int]:
 
 
 def _normalize_quotes(text: str) -> tuple[str, int]:
+    if text.isascii():
+        return text, 0
     fixes = 0
 
     def _sub(match: re.Match[str]) -> str:
@@ -409,6 +429,52 @@ def _normalize_quotes(text: str) -> tuple[str, int]:
     return _QUOTE_ASCII_RE.sub(_sub, text), fixes
 
 
+def _clean_text_into(text: str, options: TextCleanOptions, totals: TextFixStats) -> str:
+    """Clean a single text string and accumulate counters directly into totals."""
+    if not options.enabled or not text:
+        return text
+
+    current = text
+    is_ascii = current.isascii()
+
+    if not is_ascii:
+        if options.fix_encoding:
+            current, n_enc = repair_mojibake(current)
+            if n_enc:
+                totals.encoding_fixes += n_enc
+
+        if options.fix_ocr_ligatures:
+            current, n_lig = _fix_ocr_ligatures(current)
+            if n_lig:
+                totals.ligature_fixes += n_lig
+
+    if options.fix_whitespace:
+        current, n_ws = _fix_whitespace(current)
+        if n_ws:
+            totals.whitespace_fixes += n_ws
+
+    if options.fix_punctuation:
+        current, n_punct = _fix_punctuation(current)
+        if n_punct:
+            totals.punctuation_fixes += n_punct
+
+    if not is_ascii:
+        if options.normalize_quotes:
+            current, n_quotes = _normalize_quotes(current)
+            if n_quotes:
+                totals.quote_fixes += n_quotes
+
+        if (
+            options.normalize_unicode
+            and not current.isascii()
+            and not unicodedata.is_normalized("NFC", current)
+        ):
+            totals.unicode_normalizations += 1
+            current = unicodedata.normalize("NFC", current)
+
+    return current
+
+
 def clean_text(text: str, options: TextCleanOptions) -> tuple[str, TextFixStats]:
     """Clean a single text string according to TextCleanOptions.
 
@@ -416,47 +482,8 @@ def clean_text(text: str, options: TextCleanOptions) -> tuple[str, TextFixStats]
     punctuation normalization, and Unicode NFC runs last.
     """
     stats = TextFixStats()
-    if not options.enabled or not text:
-        return text, stats
-
-    current = text
-
-    if options.fix_encoding:
-        current, n_enc = repair_mojibake(current)
-        stats.encoding_fixes += n_enc
-
-    if options.fix_ocr_ligatures:
-        current, n_lig = _fix_ocr_ligatures(current)
-        stats.ligature_fixes += n_lig
-
-    if options.fix_whitespace:
-        current, n_ws = _fix_whitespace(current)
-        stats.whitespace_fixes += n_ws
-
-    if options.fix_punctuation:
-        current, n_punct = _fix_punctuation(current)
-        stats.punctuation_fixes += n_punct
-
-    if options.normalize_quotes:
-        current, n_quotes = _normalize_quotes(current)
-        stats.quote_fixes += n_quotes
-
-    if options.normalize_unicode:
-        nfc = unicodedata.normalize("NFC", current)
-        if nfc != current:
-            stats.unicode_normalizations += 1
-            current = nfc
-
-    return current, stats
-
-
-def _accumulate_stats(target: TextFixStats, delta: TextFixStats) -> None:
-    target.encoding_fixes += delta.encoding_fixes
-    target.whitespace_fixes += delta.whitespace_fixes
-    target.ligature_fixes += delta.ligature_fixes
-    target.punctuation_fixes += delta.punctuation_fixes
-    target.quote_fixes += delta.quote_fixes
-    target.unicode_normalizations += delta.unicode_normalizations
+    cleaned = _clean_text_into(text, options, stats)
+    return cleaned, stats
 
 
 def _clean_element_text_recursive(
@@ -470,18 +497,20 @@ def _clean_element_text_recursive(
     if lname in _SKIP_TEXT_TAGS:
         return
 
-    if el.text:
-        cleaned_text, delta = clean_text(el.text, options)
-        el.text = cleaned_text
-        _accumulate_stats(totals, delta)
+    el_text = el.text
+    if el_text:
+        cleaned_text = _clean_text_into(el_text, options, totals)
+        if cleaned_text is not el_text:
+            el.text = cleaned_text
 
     for child in el:
         if isinstance(child.tag, str):
             _clean_element_text_recursive(child, options, totals)
-        if child.tail:
-            cleaned_tail, delta = clean_text(child.tail, options)
-            child.tail = cleaned_tail
-            _accumulate_stats(totals, delta)
+        child_tail = child.tail
+        if child_tail:
+            cleaned_tail = _clean_text_into(child_tail, options, totals)
+            if cleaned_tail is not child_tail:
+                child.tail = cleaned_tail
 
 
 def clean_xhtml_text(doc: etree._Element, options: TextCleanOptions) -> TextFixStats:

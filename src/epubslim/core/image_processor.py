@@ -270,19 +270,22 @@ def _effective_bounds(profile: DeviceProfile) -> tuple[int, int]:
     )
 
 
-def _flatten_alpha_to_white(img: Image.Image) -> Image.Image:
+def _flatten_alpha_to_white(
+    img: Image.Image,
+    *,
+    target_grayscale: bool = False,
+) -> Image.Image:
     has_alpha = img.mode in {"RGBA", "LA", "PA", "RGBa", "La"} or (
         img.mode == "P" and "transparency" in img.info
     )
+    target_mode = "L" if target_grayscale else "RGB"
     if has_alpha:
         rgba = img.convert("RGBA")
         white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        return Image.alpha_composite(white_bg, rgba).convert("RGB")
-    if img.mode in {"L", "RGB"}:
-        return img.copy()
-    if img.mode == "1":
-        return img.convert("L")
-    return img.convert("RGB")
+        return Image.alpha_composite(white_bg, rgba).convert(target_mode)
+    if img.mode == target_mode:
+        return img
+    return img.convert(target_mode)
 
 
 def _apply_contrast(gray: Image.Image, options: ImageOptions) -> Image.Image:
@@ -394,14 +397,12 @@ def _encode_processed_image(
     effective_mode: ImageMode,
 ) -> ImageProcessResult:
     max_w, max_h = _effective_bounds(profile)
-    img = work.copy()
-    if img.width > max_w or img.height > max_h:
-        img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
-
-    out_w, out_h = img.size
 
     if effective_mode is ImageMode.COLOR_JPEG:
-        rgb = img if img.mode == "RGB" else img.convert("RGB")
+        rgb = work if work.mode == "RGB" else work.convert("RGB")
+        if rgb.width > max_w or rgb.height > max_h:
+            rgb.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+        out_w, out_h = rgb.size
         jpeg_bytes = _encode_baseline_jpeg(rgb, quality=options.jpeg_quality)
         return ImageProcessResult(
             data=jpeg_bytes,
@@ -413,7 +414,11 @@ def _encode_processed_image(
             used_indexed_png=False,
         )
 
-    gray = img if img.mode == "L" else img.convert("L")
+    # Convert to single-channel 8-bit grayscale BEFORE LANCZOS downscaling (3x less work).
+    gray = work if work.mode == "L" else work.convert("L")
+    if gray.width > max_w or gray.height > max_h:
+        gray.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+    out_w, out_h = gray.size
 
     if effective_mode is ImageMode.DITHERED_4LEVEL:
         gray = _apply_contrast(gray, options)
@@ -523,10 +528,10 @@ def process_image_bytes(
                     used_indexed_png=False,
                 )
 
-        transposed = ImageOps.exif_transpose(opened)
-        work = _flatten_alpha_to_white(transposed)
-
-    return _encode_processed_image(work, options, profile, effective_mode=effective_mode)
+        transposed = ImageOps.exif_transpose(opened) if orientation != 1 else opened
+        target_gray = effective_mode is not ImageMode.COLOR_JPEG
+        work = _flatten_alpha_to_white(transposed, target_grayscale=target_gray)
+        return _encode_processed_image(work, options, profile, effective_mode=effective_mode)
 
 
 def split_landscape_spread_bytes(
@@ -548,15 +553,18 @@ def split_landscape_spread_bytes(
 
     with Image.open(io.BytesIO(raw_bytes)) as opened:
         opened.load()
-        transposed = ImageOps.exif_transpose(opened)
+        exif = opened.getexif()
+        orientation = int(exif.get(_EXIF_ORIENTATION_TAG, 1)) if exif else 1
+        transposed = ImageOps.exif_transpose(opened) if orientation != 1 else opened
         width, height = transposed.size
         if height <= 0 or width < 2 or (width / height) < LIGHT_NOVEL_MIN_ASPECT_RATIO:
             return None
-        work = _flatten_alpha_to_white(transposed)
+        target_gray = options.mode is not ImageMode.COLOR_JPEG
+        work = _flatten_alpha_to_white(transposed, target_grayscale=target_gray)
 
-    mid = width // 2
-    left_half = work.crop((0, 0, mid, height))
-    right_half = work.crop((mid, 0, width, height))
+        mid = width // 2
+        left_half = work.crop((0, 0, mid, height))
+        right_half = work.crop((mid, 0, width, height))
 
     if options.light_novel_rotate_left:
         # RTL reading order for Japanese manga / light novels: right page first, then left page.

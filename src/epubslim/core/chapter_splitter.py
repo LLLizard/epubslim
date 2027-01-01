@@ -22,7 +22,7 @@ from typing import Final
 from lxml import etree
 
 from epubslim.core.metadata import OPF_NS
-from epubslim.core.xhtml import SVG_NS, XML_NS, local_name, serialize_xhtml
+from epubslim.core.xhtml import SVG_NS, VOID_ELEMENTS, XML_NS, local_name, serialize_xhtml
 
 HARD_CAP_RATIO: Final[float] = 1.25
 _MIN_PREFERRED_SEMANTIC_RATIO: Final[float] = 0.45
@@ -460,6 +460,35 @@ def _allocate_chunk_arc_path(
         suffix += 1
 
 
+def _exceeds_max_bytes(doc: etree._Element, *, max_bytes: int, minify: bool) -> bool:
+    """Return True iff serialized XHTML exceeds max_bytes, skipping deepcopy when clearly under."""
+    raw_len = len(
+        etree.tostring(
+            doc,
+            encoding="utf-8",
+            xml_declaration=True,
+            method="xml",
+            pretty_print=False,
+        )
+    )
+    if raw_len <= max_bytes:
+        has_entity = any(True for _ in doc.iter(etree.Entity))
+        if not has_entity:
+            extra_bytes = 0
+            for el in doc.iter():
+                if not isinstance(el.tag, str) or len(el) != 0 or el.text is not None:
+                    continue
+                if el.tag.startswith(f"{{{SVG_NS}}}"):
+                    continue
+                lname = local_name(el.tag)
+                if lname not in VOID_ELEMENTS:
+                    prefix_len = len(el.prefix.encode("utf-8")) + 1 if el.prefix else 0
+                    extra_bytes += prefix_len + len(lname.encode("utf-8")) + 2
+            if raw_len + extra_bytes <= max_bytes:
+                return False
+    return len(serialize_xhtml(doc, minify=minify)) > max_bytes
+
+
 def split_xhtml_chapter(
     doc: etree._Element,
     arc_path: str,
@@ -473,8 +502,7 @@ def split_xhtml_chapter(
         raise ValueError("max_kb must be positive")
 
     max_bytes = max_kb * 1024
-    current_bytes = len(serialize_xhtml(doc, minify=minify))
-    if current_bytes <= max_bytes:
+    if not _exceeds_max_bytes(doc, max_bytes=max_bytes, minify=minify):
         return None
 
     head, body = _find_head_and_body(doc)
@@ -482,7 +510,7 @@ def split_xhtml_chapter(
         return None
 
     shell_html, _ = _make_chunk_shell(doc, head, body, include_body_id=True)
-    shell_overhead = len(serialize_xhtml(shell_html, minify=minify))
+    shell_overhead = len(serialize_xhtml(shell_html, minify=minify, in_place=True))
     hard_max_bytes = int(max_bytes * HARD_CAP_RATIO)
 
     counter = [0]
@@ -507,43 +535,48 @@ def split_xhtml_chapter(
     if len(raw_chunks) < 2:
         return None
 
-    # Build chunk docs and enforce hard_max_bytes on actual serialized output for multi-unit chunks.
-    finalized_unit_lists: list[list[_SplitUnit]] = []
+    # Build chunk docs once per finalized chunk, enforcing hard_max_bytes on actual output.
+    finalized_docs: list[etree._Element] = []
+    emitted_wrapper_ids: set[int] = set()
     pending = list(raw_chunks)
     while pending:
         curr_units = pending.pop(0)
-        if len(curr_units) > 1:
-            probe_doc = _build_chunk_doc(
-                doc,
-                head,
-                body,
-                curr_units,
-                is_first_chunk=not finalized_unit_lists,
-                emitted_wrapper_ids=set(),
-            )
-            actual_size = len(serialize_xhtml(probe_doc, minify=minify))
-            if actual_size > hard_max_bytes:
-                overflow: list[_SplitUnit] = []
-                while len(curr_units) > 1:
-                    overflow.insert(0, curr_units.pop())
-                    probe_doc = _build_chunk_doc(
-                        doc,
-                        head,
-                        body,
-                        curr_units,
-                        is_first_chunk=not finalized_unit_lists,
-                        emitted_wrapper_ids=set(),
-                    )
-                    if len(serialize_xhtml(probe_doc, minify=minify)) <= hard_max_bytes:
-                        break
-                if overflow:
-                    if pending:
-                        pending[0] = overflow + pending[0]
-                    else:
-                        pending.append(overflow)
-        finalized_unit_lists.append(curr_units)
+        is_first = not finalized_docs
+        trial_emitted = set(emitted_wrapper_ids)
+        candidate_doc = _build_chunk_doc(
+            doc,
+            head,
+            body,
+            curr_units,
+            is_first_chunk=is_first,
+            emitted_wrapper_ids=trial_emitted,
+        )
+        if len(curr_units) > 1 and _exceeds_max_bytes(
+            candidate_doc, max_bytes=hard_max_bytes, minify=minify
+        ):
+            overflow: list[_SplitUnit] = []
+            while len(curr_units) > 1:
+                overflow.insert(0, curr_units.pop())
+                trial_emitted = set(emitted_wrapper_ids)
+                candidate_doc = _build_chunk_doc(
+                    doc,
+                    head,
+                    body,
+                    curr_units,
+                    is_first_chunk=is_first,
+                    emitted_wrapper_ids=trial_emitted,
+                )
+                if not _exceeds_max_bytes(candidate_doc, max_bytes=hard_max_bytes, minify=minify):
+                    break
+            if overflow:
+                if pending:
+                    pending[0] = overflow + pending[0]
+                else:
+                    pending.append(overflow)
+        emitted_wrapper_ids = trial_emitted
+        finalized_docs.append(candidate_doc)
 
-    if len(finalized_unit_lists) < 2:
+    if len(finalized_docs) < 2:
         return None
 
     norm_orig = posixpath.normpath(arc_path)
@@ -551,19 +584,10 @@ def split_xhtml_chapter(
     occupied_lower = {posixpath.normpath(p).lower() for p in occupied_paths}
     occupied_lower.discard(norm_orig.lower())
 
-    emitted_wrapper_ids: set[int] = set()
     chunks: list[ChapterChunk] = []
     id_to_chunk: dict[str, str] = {}
 
-    for idx, chunk_units in enumerate(finalized_unit_lists, start=1):
-        chunk_doc = _build_chunk_doc(
-            doc,
-            head,
-            body,
-            chunk_units,
-            is_first_chunk=(idx == 1),
-            emitted_wrapper_ids=emitted_wrapper_ids,
-        )
+    for idx, chunk_doc in enumerate(finalized_docs, start=1):
         chunk_arc = _allocate_chunk_arc_path(stem, ext or ".xhtml", idx, occupied_lower)
         elem_ids = _collect_doc_ids(chunk_doc)
         for el_id in elem_ids:
@@ -595,6 +619,16 @@ def _doc_contains_svg(doc: etree._Element) -> bool:
     return False
 
 
+def _normalize_split_first_chunk(
+    split_first_chunk: Mapping[str, str],
+) -> tuple[dict[str, str], dict[str, str]]:
+    first_norm = {
+        posixpath.normpath(k): posixpath.normpath(v) for k, v in split_first_chunk.items()
+    }
+    first_lower = {k.lower(): k for k in first_norm}
+    return first_norm, first_lower
+
+
 def _rewrite_href_value(
     raw_href: str,
     base_arc_path: str,
@@ -602,6 +636,7 @@ def _rewrite_href_value(
     id_to_chunk: Mapping[tuple[str, str], str],
     *,
     original_doc_arc_path: str | None = None,
+    normalized_first: tuple[dict[str, str], dict[str, str]] | None = None,
 ) -> str | None:
     parts = _split_href_parts(raw_href)
     if parts is None:
@@ -627,10 +662,10 @@ def _rewrite_href_value(
     if resolved is None:
         return None
 
-    first_norm = {
-        posixpath.normpath(k): posixpath.normpath(v) for k, v in split_first_chunk.items()
-    }
-    first_lower = {k.lower(): k for k in first_norm}
+    if normalized_first is not None:
+        first_norm, first_lower = normalized_first
+    else:
+        first_norm, first_lower = _normalize_split_first_chunk(split_first_chunk)
     canonical_orig = resolved if resolved in first_norm else first_lower.get(resolved.lower())
     if canonical_orig is None:
         return None
@@ -767,6 +802,7 @@ def update_opf_for_split_chapters(
     # Rewrite OPF <guide>/<reference href="..."> if present (EPUB 2 legacy).
     if guide is not None:
         split_first = {res.original_arc_path: res.chunks[0].arc_path for res in split_results}
+        normalized_first = _normalize_split_first_chunk(split_first)
         id_map: dict[tuple[str, str], str] = {}
         for res in split_results:
             for el_id, chunk_arc in res.id_to_chunk.items():
@@ -778,7 +814,13 @@ def update_opf_for_split_chapters(
             raw_href = (ref_el.get("href") or "").strip()
             if not raw_href:
                 continue
-            rewritten = _rewrite_href_value(raw_href, opf_rel_path, split_first, id_map)
+            rewritten = _rewrite_href_value(
+                raw_href,
+                opf_rel_path,
+                split_first,
+                id_map,
+                normalized_first=normalized_first,
+            )
             if rewritten is not None and rewritten != raw_href:
                 ref_el.set("href", rewritten)
 
@@ -797,6 +839,7 @@ def rewrite_xhtml_split_links(
     if not split_first_chunk and original_doc_arc_path is None:
         return 0
 
+    normalized_first = _normalize_split_first_chunk(split_first_chunk)
     rewritten_count = 0
     for el in doc.iter():
         if not isinstance(el.tag, str):
@@ -812,6 +855,7 @@ def rewrite_xhtml_split_links(
             split_first_chunk,
             id_to_chunk,
             original_doc_arc_path=original_doc_arc_path,
+            normalized_first=normalized_first,
         )
         if new_href is not None and new_href != raw_href:
             el.set("href", new_href)
@@ -830,6 +874,7 @@ def rewrite_ncx_split_links(
     if not split_first_chunk:
         return 0
 
+    normalized_first = _normalize_split_first_chunk(split_first_chunk)
     rewritten_count = 0
     for el in ncx_root.iter():
         if not isinstance(el.tag, str) or local_name(el.tag).lower() != "content":
@@ -837,7 +882,13 @@ def rewrite_ncx_split_links(
         raw_src = (el.get("src") or "").strip()
         if not raw_src:
             continue
-        new_src = _rewrite_href_value(raw_src, ncx_arc_path, split_first_chunk, id_to_chunk)
+        new_src = _rewrite_href_value(
+            raw_src,
+            ncx_arc_path,
+            split_first_chunk,
+            id_to_chunk,
+            normalized_first=normalized_first,
+        )
         if new_src is not None and new_src != raw_src:
             el.set("src", new_src)
             rewritten_count += 1

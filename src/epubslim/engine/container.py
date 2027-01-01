@@ -15,7 +15,7 @@ import urllib.parse
 import uuid
 import zipfile
 import zlib
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from pathlib import Path
 
 from lxml import etree
@@ -94,8 +94,8 @@ def is_epub_junk_path(arcname: str) -> bool:
     return bool(parts and parts[-1] in EPUB_JUNK_BASENAMES)
 
 
-def validate_archive_member_path(arcname: str, dest_dir: Path) -> Path:
-    """Validate a ZIP member path against zip-slip and return its safe target Path."""
+def _validate_archive_member_parts(arcname: str) -> list[str]:
+    """Validate lexical archive path invariants and return normalized path segments."""
     if not arcname or "\x00" in arcname or "\\" in arcname:
         raise ContainerError(
             ErrorCode.UNSAFE_ARCHIVE_PATH,
@@ -125,24 +125,52 @@ def validate_archive_member_path(arcname: str, dest_dir: Path) -> Path:
             ErrorCode.UNSAFE_ARCHIVE_PATH,
             f"Path traversal or malformed segment in archive member: {arcname!r}",
         )
+    return parts
 
-    dest_resolved = dest_dir.resolve()
-    target_resolved = (dest_resolved / Path(*parts)).resolve()
+
+def _validate_member_path_resolved(
+    arcname: str,
+    dest_resolved: Path,
+    dest_resolved_str: str,
+    *,
+    check_symlinks: bool = True,
+) -> Path:
+    """Validate arcname against an already-resolved destination directory."""
+    parts = _validate_archive_member_parts(arcname)
+    candidate = dest_resolved.joinpath(*parts)
+    if check_symlinks:
+        target_resolved = candidate.resolve()
+        target_str = str(target_resolved)
+    else:
+        target_str = os.path.normpath(str(candidate))
+        target_resolved = Path(target_str)
+
     try:
-        common = os.path.commonpath([str(dest_resolved), str(target_resolved)])
+        common = os.path.commonpath([dest_resolved_str, target_str])
     except ValueError as exc:
         raise ContainerError(
             ErrorCode.UNSAFE_ARCHIVE_PATH,
             f"Archive member escapes destination directory: {arcname!r}",
         ) from exc
 
-    if common != str(dest_resolved) or target_resolved == dest_resolved:
+    if common != dest_resolved_str or target_resolved == dest_resolved:
         raise ContainerError(
             ErrorCode.UNSAFE_ARCHIVE_PATH,
             f"Archive member escapes destination directory: {arcname!r}",
         )
 
     return target_resolved
+
+
+def validate_archive_member_path(arcname: str, dest_dir: Path) -> Path:
+    """Validate a ZIP member path against zip-slip and return its safe target Path."""
+    dest_resolved = dest_dir.resolve()
+    return _validate_member_path_resolved(
+        arcname,
+        dest_resolved,
+        str(dest_resolved),
+        check_symlinks=True,
+    )
 
 
 def check_drm(zf: zipfile.ZipFile) -> bool:
@@ -184,6 +212,13 @@ def check_drm(zf: zipfile.ZipFile) -> bool:
     return False
 
 
+def _dir_has_entries(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    with os.scandir(path) as it:
+        return next(it, None) is not None
+
+
 def validate_archive_safety(
     zf: zipfile.ZipFile,
     dest_dir: Path,
@@ -201,9 +236,18 @@ def validate_archive_safety(
             f"Archive exceeds maximum entry count ({len(infos)} > {max_entries})",
         )
 
+    dest_resolved = dest_dir.resolve()
+    dest_resolved_str = str(dest_resolved)
+    check_symlinks = _dir_has_entries(dest_resolved)
+
     declared_total = 0
     for info in infos:
-        validate_archive_member_path(info.filename, dest_dir)
+        _validate_member_path_resolved(
+            info.filename,
+            dest_resolved,
+            dest_resolved_str,
+            check_symlinks=check_symlinks,
+        )
         if info.file_size < 0:
             raise ContainerError(
                 ErrorCode.CORRUPT_ARCHIVE,
@@ -217,6 +261,96 @@ def validate_archive_safety(
             )
 
 
+def safe_extract_zip(
+    zf: zipfile.ZipFile,
+    dest_dir: Path,
+    *,
+    max_uncompressed_bytes: int = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+    prevalidated: bool = False,
+) -> dict[str, Path]:
+    """Extract an already-open EPUB ZipFile safely and return {arcname: disk_path}."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest_dir.resolve()
+    dest_resolved_str = str(dest_resolved)
+    check_symlinks = _dir_has_entries(dest_resolved)
+
+    infos = zf.infolist()
+    if not prevalidated:
+        if not infos:
+            raise ContainerError(ErrorCode.CORRUPT_ARCHIVE, "EPUB archive is empty")
+        if len(infos) > max_entries:
+            raise ContainerError(
+                ErrorCode.CORRUPT_ARCHIVE,
+                f"Archive exceeds maximum entry count ({len(infos)} > {max_entries})",
+            )
+
+    declared_total = 0
+    validated_entries: list[tuple[zipfile.ZipInfo, Path]] = []
+    for info in infos:
+        target = _validate_member_path_resolved(
+            info.filename,
+            dest_resolved,
+            dest_resolved_str,
+            check_symlinks=check_symlinks,
+        )
+        if not prevalidated:
+            if info.file_size < 0:
+                raise ContainerError(
+                    ErrorCode.CORRUPT_ARCHIVE,
+                    f"Archive entry {info.filename!r} reports invalid negative size",
+                )
+            declared_total += info.file_size
+            if declared_total > max_uncompressed_bytes:
+                raise ContainerError(
+                    ErrorCode.CORRUPT_ARCHIVE,
+                    f"Archive uncompressed size exceeds limit ({max_uncompressed_bytes} bytes)",
+                )
+        if info.is_dir() or info.filename.endswith("/") or is_os_junk_path(info.filename):
+            continue
+        validated_entries.append((info, target))
+
+    extracted: dict[str, Path] = {}
+    created_dirs: set[Path] = {dest_resolved}
+    actual_total = 0
+
+    for info, target in validated_entries:
+        parent = target.parent
+        if parent not in created_dirs:
+            parent.mkdir(parents=True, exist_ok=True)
+            created_dirs.add(parent)
+        try:
+            with zf.open(info, "r") as src, target.open("wb") as dst:
+                while True:
+                    chunk = src.read(_EXTRACT_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    actual_total += len(chunk)
+                    if actual_total > max_uncompressed_bytes:
+                        raise ContainerError(
+                            ErrorCode.CORRUPT_ARCHIVE,
+                            "Archive exceeded uncompressed size limit during extraction "
+                            f"({max_uncompressed_bytes} bytes)",
+                        )
+                    dst.write(chunk)
+        except ContainerError:
+            raise
+        except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+            raise ContainerError(
+                ErrorCode.CORRUPT_ARCHIVE,
+                f"Corrupt ZIP entry {info.filename!r}: {exc}",
+            ) from exc
+        except OSError as exc:
+            raise ContainerError(
+                ErrorCode.IO_ERROR,
+                f"Failed extracting {info.filename!r}: {exc}",
+            ) from exc
+
+        extracted[info.filename] = target
+
+    return extracted
+
+
 def safe_extract_epub(
     epub_path: Path,
     dest_dir: Path,
@@ -225,9 +359,6 @@ def safe_extract_epub(
     max_entries: int = DEFAULT_MAX_ENTRIES,
 ) -> list[str]:
     """Extract an EPUB member-by-member with zip-slip and streamed bomb guards."""
-    extracted: list[str] = []
-    dest_dir.mkdir(parents=True, exist_ok=True)
-
     try:
         zf = zipfile.ZipFile(epub_path, "r")
     except (zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
@@ -236,53 +367,14 @@ def safe_extract_epub(
         raise ContainerError(ErrorCode.IO_ERROR, f"Unable to open EPUB archive: {exc}") from exc
 
     with zf:
-        validate_archive_safety(
+        extracted = safe_extract_zip(
             zf,
             dest_dir,
             max_uncompressed_bytes=max_uncompressed_bytes,
             max_entries=max_entries,
         )
 
-        actual_total = 0
-        for info in zf.infolist():
-            if info.is_dir() or info.filename.endswith("/"):
-                continue
-            if is_os_junk_path(info.filename):
-                continue
-
-            target = validate_archive_member_path(info.filename, dest_dir)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                with zf.open(info, "r") as src, target.open("wb") as dst:
-                    while True:
-                        chunk = src.read(_EXTRACT_CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        actual_total += len(chunk)
-                        if actual_total > max_uncompressed_bytes:
-                            raise ContainerError(
-                                ErrorCode.CORRUPT_ARCHIVE,
-                                "Archive exceeded uncompressed size limit during extraction "
-                                f"({max_uncompressed_bytes} bytes)",
-                            )
-                        dst.write(chunk)
-            except ContainerError:
-                raise
-            except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
-                raise ContainerError(
-                    ErrorCode.CORRUPT_ARCHIVE,
-                    f"Corrupt ZIP entry {info.filename!r}: {exc}",
-                ) from exc
-            except OSError as exc:
-                raise ContainerError(
-                    ErrorCode.IO_ERROR,
-                    f"Failed extracting {info.filename!r}: {exc}",
-                ) from exc
-
-            extracted.append(info.filename)
-
-    extracted.sort()
-    return extracted
+    return sorted(extracted)
 
 
 def _parse_opf_path_from_container(container_bytes: bytes) -> str:
@@ -348,8 +440,25 @@ def locate_opf_path_in_zip(zf: zipfile.ZipFile) -> str:
     )
 
 
-def _find_extracted_file_ci(root_dir: Path, target_rel: str) -> tuple[str, Path] | None:
+def _find_extracted_file_ci(
+    root_dir: Path,
+    target_rel: str,
+    *,
+    extracted_files: Mapping[str, Path] | None = None,
+) -> tuple[str, Path] | None:
     """Resolve an extracted file path, falling back to case-insensitive match on POSIX FS."""
+    if extracted_files is not None:
+        exact_path = extracted_files.get(target_rel)
+        if exact_path is not None and exact_path.is_file():
+            return target_rel, exact_path
+        target_lower = target_rel.lower()
+        for rel_posix in sorted(extracted_files):
+            if rel_posix.lower() == target_lower:
+                path = extracted_files[rel_posix]
+                if path.is_file():
+                    return rel_posix, path
+        return None
+
     exact = validate_archive_member_path(target_rel, root_dir)
     if exact.is_file():
         return target_rel, exact
@@ -365,9 +474,17 @@ def _find_extracted_file_ci(root_dir: Path, target_rel: str) -> tuple[str, Path]
     return None
 
 
-def locate_opf_path(root_dir: Path) -> str:
+def locate_opf_path(
+    root_dir: Path,
+    *,
+    extracted_files: Mapping[str, Path] | None = None,
+) -> str:
     """Locate and validate the OPF package path inside an extracted EPUB directory."""
-    container_found = _find_extracted_file_ci(root_dir, "META-INF/container.xml")
+    container_found = _find_extracted_file_ci(
+        root_dir,
+        "META-INF/container.xml",
+        extracted_files=extracted_files,
+    )
     if container_found is None:
         raise ContainerError(ErrorCode.MISSING_OPF, "Missing META-INF/container.xml")
     _, container_path = container_found
@@ -381,7 +498,11 @@ def locate_opf_path(root_dir: Path) -> str:
         ) from exc
 
     opf_rel = _parse_opf_path_from_container(container_bytes)
-    opf_found = _find_extracted_file_ci(root_dir, opf_rel)
+    opf_found = _find_extracted_file_ci(
+        root_dir,
+        opf_rel,
+        extracted_files=extracted_files,
+    )
     if opf_found is None:
         raise ContainerError(
             ErrorCode.MISSING_OPF,
@@ -406,6 +527,7 @@ def repackage_epub_atomic(
     *,
     store_compressed_media_uncompressed: bool = True,
     allowed_arc_paths: Collection[str] | None = None,
+    source_files: Mapping[str, Path] | None = None,
 ) -> int:
     """Repackage an extracted EPUB into an MCU-friendly archive and commit via os.replace().
 
@@ -415,6 +537,9 @@ def repackage_epub_atomic(
     OS junk and known reader junk (such as ``iTunesMetadata.plist`` and
     ``calibre_bookmarks.txt``) are always excluded unless explicitly listed in
     ``allowed_arc_paths``.
+
+    When ``source_files`` is provided, uses that ``{arcname: Path}`` inventory directly
+    instead of walking ``source_dir`` with ``rglob("*")``.
 
     Returns the count of raster media entries written with ZIP_STORED.
     """
@@ -429,11 +554,21 @@ def repackage_epub_atomic(
         else None
     )
 
+    if source_files is not None:
+        candidate_files = [
+            (rel_posix, file_path)
+            for rel_posix, file_path in source_files.items()
+            if file_path.is_file()
+        ]
+    else:
+        candidate_files = [
+            (file_path.relative_to(source_dir).as_posix(), file_path)
+            for file_path in source_dir.rglob("*")
+            if file_path.is_file()
+        ]
+
     all_files: dict[str, Path] = {}
-    for file_path in source_dir.rglob("*"):
-        if not file_path.is_file():
-            continue
-        rel_posix = file_path.relative_to(source_dir).as_posix()
+    for rel_posix, file_path in candidate_files:
         if is_os_junk_path(rel_posix):
             continue
         norm_lower = posixpath.normpath(rel_posix).lower()
@@ -529,6 +664,7 @@ __all__ = [
     "locate_opf_path_in_zip",
     "repackage_epub_atomic",
     "safe_extract_epub",
+    "safe_extract_zip",
     "validate_archive_member_path",
     "validate_archive_safety",
 ]

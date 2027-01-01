@@ -130,3 +130,34 @@ def test_epub2_doctype_resolves_html5_entities_and_strips_xxe() -> None:
     assert "NEVER_EXPAND" not in text
     assert b"&xxe;" not in serialized
     assert b"&custom;" not in serialized
+
+
+def test_serialize_xhtml_in_place_matches_non_mutating_output() -> None:
+    source = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<html xmlns="http://www.w3.org/1999/xhtml">\n'
+        b"  <head>\n"
+        b"    <title/>\n"
+        b"  </head>\n"
+        b"  <body>\n"
+        b"    <p>Hello <em>world</em><br/></p>\n"
+        b"    <div/>\n"
+        b"    <pre>  keep\n  spaces</pre>\n"
+        b"  </body>\n"
+        b"</html>\n"
+    )
+    doc_copy = parse_xhtml(source, repair=True)
+    doc_inplace = parse_xhtml(source, repair=True)
+
+    # Default serialize_xhtml must NOT mutate caller's DOM.
+    body_before = doc_copy.find(f"{{{XHTML_NS}}}body")
+    assert body_before is not None and body_before.text is not None
+    expected_bytes = serialize_xhtml(doc_copy, minify=True, in_place=False)
+    assert body_before.text is not None  # unchanged on non-mutating path
+
+    # in_place=True must produce bit-for-bit identical compact XHTML bytes.
+    inplace_bytes = serialize_xhtml(doc_inplace, minify=True, in_place=True)
+    assert inplace_bytes == expected_bytes
+    assert b"<title></title>" in inplace_bytes
+    assert b"<div></div>" in inplace_bytes
+    assert b"<br/>" in inplace_bytes

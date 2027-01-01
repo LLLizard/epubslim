@@ -352,3 +352,53 @@ def test_rejects_unknown_three_letter_language_codes_for_fallback() -> None:
     assert normalize_opf_language(opf_unk, default_language="it") == "it"
     lang_el = opf_unk.find(".//{http://purl.org/dc/elements/1.1/}language")
     assert lang_el is not None and lang_el.text == "it"
+
+
+def test_text_cleaner_fast_paths_preserve_exact_stats_and_multilingual_safety() -> None:
+    opts = TextCleanOptions(
+        fix_encoding=True,
+        fix_whitespace=True,
+        fix_ocr_ligatures=True,
+        fix_punctuation=True,
+        normalize_quotes=True,
+        normalize_unicode=True,
+    )
+
+    # Clean ASCII without triggers: zero changes, zero stats.
+    clean_ascii = "Simple clean paragraph without triggers"
+    out_ascii, stats_ascii = clean_text(clean_ascii, opts)
+    assert out_ascii == clean_ascii
+    assert stats_ascii.encoding_fixes == 0
+    assert stats_ascii.whitespace_fixes == 0
+    assert stats_ascii.ligature_fixes == 0
+    assert stats_ascii.punctuation_fixes == 0
+    assert stats_ascii.quote_fixes == 0
+    assert stats_ascii.unicode_normalizations == 0
+
+    # Mixed ASCII whitespace/control characters where stripping NUL creates a double space.
+    dirty_ws = "hello \x00 world\r\nnext\t\tline  end"
+    out_ws, stats_ws = clean_text(dirty_ws, TextCleanOptions())
+    assert out_ws == "hello world\nnext line end"
+    assert stats_ws.whitespace_fixes == 5  # 1 ctrl + 1 crlf + 3 multi-space/tab runs
+
+    # Non-ASCII multilingual + NFD + mojibake + ligature + quotes + punctuation in XHTML.
+    nfd_word = unicodedata.normalize("NFD", "caffè")
+    doc = parse_xhtml(
+        (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title></head><body>'
+            f"<p>PerchÃ© \ufb01ne  {nfd_word} ,e \u201cbonjour\u201d</p>"
+            "<p>日本語テスト Привет Ελληνικά مرحبا</p>"
+            "</body></html>"
+        ).encode()
+    )
+    totals = clean_xhtml_text(doc, opts)
+    paragraphs = ["".join(p.itertext()) for p in doc.iter("{http://www.w3.org/1999/xhtml}p")]
+    assert paragraphs[0] == 'Perché fine caffè, e "bonjour"'
+    assert paragraphs[1] == "日本語テスト Привет Ελληνικά مرحبا"
+    assert totals.encoding_fixes == 1
+    assert totals.ligature_fixes == 1
+    assert totals.whitespace_fixes == 1
+    assert totals.punctuation_fixes == 2
+    assert totals.quote_fixes == 2
+    assert totals.unicode_normalizations == 1
