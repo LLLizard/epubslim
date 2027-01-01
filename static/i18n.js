@@ -222,6 +222,8 @@ export const MESSAGES = {
 
     // Footer
     footer_note: "epubslim · MIT License · Pure client-side WebAssembly (Pyodide)",
+    footer_runtime_note:
+      "The Python runtime (Pyodide) is fetched once from cdn.jsdelivr.net; your EPUB files stay on your device.",
   },
 
   it: {
@@ -436,6 +438,8 @@ export const MESSAGES = {
 
     // Footer
     footer_note: "epubslim · Licenza MIT · 100% client-side WebAssembly (Pyodide)",
+    footer_runtime_note:
+      "Il runtime Python (Pyodide) viene scaricato una sola volta da cdn.jsdelivr.net; i tuoi file EPUB restano sul tuo dispositivo.",
   },
 
   es: {
@@ -650,6 +654,8 @@ export const MESSAGES = {
 
     // Footer
     footer_note: "epubslim · Licencia MIT · WebAssembly 100% del lado del cliente (Pyodide)",
+    footer_runtime_note:
+      "El entorno Python (Pyodide) se descarga una sola vez desde cdn.jsdelivr.net; tus archivos EPUB permanecen en tu dispositivo.",
   },
 
   fr: {
@@ -864,6 +870,8 @@ export const MESSAGES = {
 
     // Footer
     footer_note: "epubslim · Licence MIT · WebAssembly 100 % côté client (Pyodide)",
+    footer_runtime_note:
+      "Le runtime Python (Pyodide) est téléchargé une seule fois depuis cdn.jsdelivr.net ; vos fichiers EPUB restent sur votre appareil.",
   },
 
   de: {
@@ -1077,6 +1085,8 @@ export const MESSAGES = {
 
     // Footer
     footer_note: "epubslim · MIT-Lizenz · Reines clientseitiges WebAssembly (Pyodide)",
+    footer_runtime_note:
+      "Die Python-Laufzeit (Pyodide) wird einmalig von cdn.jsdelivr.net geladen; deine EPUB-Dateien bleiben lokal auf deinem Gerät.",
   },
 };
 

@@ -20,6 +20,7 @@ import argparse
 import html
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
@@ -34,10 +35,25 @@ EXCLUDED_DIR_NAMES: frozenset[str] = frozenset({"cli", "tests", "__pycache__"})
 EXCLUDED_REL_FILES: frozenset[str] = frozenset({"__main__.py", "engine/batch.py"})
 EXCLUDED_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo"})
 
+CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' https://cdn.jsdelivr.net 'wasm-unsafe-eval'; "
+    "connect-src 'self' https://cdn.jsdelivr.net; "
+    "worker-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "style-src 'self'; "
+    "font-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'none'; "
+    "frame-ancestors 'none'"
+)
+
 HEADERS_CONTENT = (
     "/*\n"
     "  X-Content-Type-Options: nosniff\n"
     "  Referrer-Policy: no-referrer\n"
+    f"  Content-Security-Policy: {CSP_POLICY}\n"
     "/py/*\n"
     "  Cache-Control: public, max-age=300\n"
     "/static/*\n"
@@ -174,14 +190,15 @@ def _write_index_html(
             raise ValueError(f"Expected {closing_head!r} marker in {src_path}")
         html_text = html_text.replace(closing_head, f"{head_injection}\n{closing_head}", 1)
     if footer_injection:
-        closing_footer_line = "      </p>\n    </footer>"
-        if closing_footer_line not in html_text:
-            raise ValueError(f"Expected {closing_footer_line!r} marker in {src_path}")
-        html_text = html_text.replace(
-            closing_footer_line,
-            f"{footer_injection}\n{closing_footer_line}",
-            1,
+        footer_line_match = re.search(
+            r'(<p\s+class="footer-line">.*?)(      </p>)',
+            html_text,
+            flags=re.DOTALL,
         )
+        if footer_line_match is None:
+            raise ValueError(f"Expected .footer-line block in {src_path}")
+        insert_at = footer_line_match.start(2)
+        html_text = html_text[:insert_at] + f"{footer_injection}\n" + html_text[insert_at:]
     dst_path.write_text(html_text, encoding="utf-8")
 
 
@@ -217,12 +234,15 @@ def build_web_bundle(
 
     index_src = root / "index.html"
     static_src = root / "static"
+    favicon_src = static_src / "favicon.ico"
     pkg_src = root / "src" / "epubslim"
 
     if not index_src.is_file():
         raise FileNotFoundError(f"Missing index.html at {index_src}")
     if not static_src.is_dir():
         raise FileNotFoundError(f"Missing static/ directory at {static_src}")
+    if not favicon_src.is_file():
+        raise FileNotFoundError(f"Missing favicon.ico at {favicon_src}")
     if not pkg_src.is_dir():
         raise FileNotFoundError(f"Missing src/epubslim/ package at {pkg_src}")
 
@@ -242,6 +262,7 @@ def build_web_bundle(
         dist_dir / "static",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
     )
+    shutil.copy2(favicon_src, dist_dir / "favicon.ico")
 
     py_root = dist_dir / "py"
     pkg_dst = py_root / "epubslim"

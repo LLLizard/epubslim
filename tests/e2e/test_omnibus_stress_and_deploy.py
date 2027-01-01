@@ -588,7 +588,7 @@ def test_e2e_static_dist_deploy_readiness_gh_pages_and_cf_pages(tmp_path: Path) 
     assert proc.returncode == 0, f"build_web.py failed:\n{proc.stdout}\n{proc.stderr}"
 
     # 1. Clean-room check: dist/ contains only static web assets and Pyodide runtime modules.
-    allowed_top_level = {"index.html", "static", "py", "_headers", ".nojekyll"}
+    allowed_top_level = {"index.html", "favicon.ico", "static", "py", "_headers", ".nojekyll"}
     forbidden_parts = {
         "docs",
         "tests",
@@ -662,6 +662,9 @@ def test_e2e_static_dist_deploy_readiness_gh_pages_and_cf_pages(tmp_path: Path) 
             assert line.startswith("/"), f"Invalid path rule in _headers: {line!r}"
             saw_path_rule = True
     assert saw_path_rule and saw_header_value
+    assert any(line.lstrip().startswith("Content-Security-Policy:") for line in header_lines), (
+        "Expected Content-Security-Policy directive in dist/_headers"
+    )
 
     # 4. Serve dist/ over local HTTP at '/' (CF Pages) and '/epubslim/' (GH Pages).
     handler_cls = functools.partial(_SubpathStaticHandler, directory=str(dist_dir))
@@ -678,6 +681,22 @@ def test_e2e_static_dist_deploy_readiness_gh_pages_and_cf_pages(tmp_path: Path) 
                 body = resp.read().decode("utf-8")
                 assert "./static/app.js" in body
                 assert "./static/style.css" in body
+                assert "./static/favicon.svg" in body
+                assert "./static/favicon.ico" in body
+
+            for fav_rel in ("favicon.ico", "./static/favicon.ico"):
+                fav_url = urllib.parse.urljoin(base_url, fav_rel)
+                with urllib.request.urlopen(fav_url, timeout=5) as resp:
+                    assert resp.status == 200
+                    fav_bytes = resp.read()
+                    assert fav_bytes.startswith(b"\x00\x00\x01\x00")
+                    assert b"<!doctype html>" not in fav_bytes.lower()
+
+            svg_fav_url = urllib.parse.urljoin(base_url, "./static/favicon.svg")
+            with urllib.request.urlopen(svg_fav_url, timeout=5) as resp:
+                assert resp.status == 200
+                svg_bytes = resp.read()
+                assert svg_bytes.lstrip().startswith(b"<svg")
 
             worker_url = urllib.parse.urljoin(base_url, worker_ref)
             with urllib.request.urlopen(worker_url, timeout=5) as resp:

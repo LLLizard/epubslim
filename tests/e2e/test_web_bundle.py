@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -12,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from lxml import etree
+from PIL import Image
 from tests.testkit import (
     assert_opf_manifest_and_spine_valid,
     assert_toc_targets_resolve,
@@ -167,6 +169,9 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
 
     # Verify required static assets exist in dist/
     index_path = dist_dir / "index.html"
+    root_favicon_path = dist_dir / "favicon.ico"
+    favicon_svg_path = dist_dir / "static" / "favicon.svg"
+    favicon_ico_path = dist_dir / "static" / "favicon.ico"
     worker_path = dist_dir / "static" / "worker.js"
     app_path = dist_dir / "static" / "app.js"
     style_path = dist_dir / "static" / "style.css"
@@ -176,6 +181,9 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
 
     for required in (
         index_path,
+        root_favicon_path,
+        favicon_svg_path,
+        favicon_ico_path,
         worker_path,
         app_path,
         style_path,
@@ -298,11 +306,68 @@ def test_web_bundle_assets_worker_i18n_and_dom_contracts(tmp_path: Path) -> None
     assert dropzone_tag is not None
     assert 'role="button"' not in dropzone_tag.group(0)
 
-    # Verify dist/_headers emits both security headers and caching rules.
+    # Verify dist/_headers emits strict security headers (including CSP) and caching rules.
     headers_text = (dist_dir / "_headers").read_text(encoding="utf-8")
     assert "X-Content-Type-Options: nosniff" in headers_text
     assert "Referrer-Policy: no-referrer" in headers_text
     assert "Cache-Control: public, max-age=300" in headers_text
+
+    csp_match = re.search(r"^\s+Content-Security-Policy:\s*(.+)$", headers_text, flags=re.MULTILINE)
+    assert csp_match is not None, "Expected Content-Security-Policy header in dist/_headers"
+    csp_directives: dict[str, set[str]] = {}
+    for raw_part in csp_match.group(1).split(";"):
+        tokens = raw_part.strip().split()
+        if tokens:
+            csp_directives[tokens[0]] = set(tokens[1:])
+
+    assert csp_directives["default-src"] == {"'self'"}
+    assert csp_directives["script-src"] == {
+        "'self'",
+        "https://cdn.jsdelivr.net",
+        "'wasm-unsafe-eval'",
+    }
+    assert csp_directives["connect-src"] == {"'self'", "https://cdn.jsdelivr.net"}
+    assert csp_directives["worker-src"] == {"'self'"}
+    assert csp_directives["img-src"] == {"'self'", "data:", "blob:"}
+    assert csp_directives["style-src"] == {"'self'"}
+    assert csp_directives["font-src"] == {"'self'"}
+    assert csp_directives["object-src"] == {"'none'"}
+    assert csp_directives["base-uri"] == {"'none'"}
+    assert csp_directives["form-action"] == {"'none'"}
+    assert csp_directives["frame-ancestors"] == {"'none'"}
+    for directive_vals in csp_directives.values():
+        assert "'unsafe-inline'" not in directive_vals
+        assert "'unsafe-eval'" not in directive_vals
+        assert "*" not in directive_vals
+
+    # Verify HTML/JS stays strictly CSP-compatible (no inline styles/scripts, blob/data intact).
+    assert "<style" not in index_html.lower()
+    assert not re.search(r"\sstyle\s*=", index_html, flags=re.IGNORECASE)
+    assert not re.search(r"\son[a-z]+\s*=", index_html, flags=re.IGNORECASE)
+    assert "URL.createObjectURL(" in app_src
+    assert "data:${mime};base64," in app_src
+
+    # Verify real favicon assets and relative <link rel="icon"> tags in index.html.
+    assert '<link rel="icon" href="./static/favicon.svg" type="image/svg+xml" />' in index_html
+    assert '<link rel="icon" href="./static/favicon.ico" sizes="32x32" />' in index_html
+    svg_parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False)
+    svg_root = etree.fromstring(favicon_svg_path.read_bytes(), parser=svg_parser)
+    assert svg_root.tag.endswith("svg")
+    assert not svg_root.xpath(".//*[local-name()='script']")
+
+    ico_bytes = root_favicon_path.read_bytes()
+    assert ico_bytes == favicon_ico_path.read_bytes()
+    assert ico_bytes.startswith(b"\x00\x00\x01\x00")
+    with Image.open(io.BytesIO(ico_bytes)) as ico_img:
+        assert ico_img.format == "ICO"
+
+    # Verify brief Pyodide CDN / local-EPUB clarification note in HTML and all 5 locales.
+    assert 'class="footer-runtime-note" data-i18n="footer_runtime_note"' in index_html
+    for lang, entries in locale_maps.items():
+        note = entries["footer_runtime_note"].lower()
+        assert "pyodide" in note, f"Missing Pyodide reference in {lang} footer_runtime_note"
+        assert "cdn.jsdelivr.net" in note, f"Missing CDN host in {lang} footer_runtime_note"
+        assert "epub" in note, f"Missing local EPUB clarification in {lang} footer_runtime_note"
 
     # Default local index.html must remain free of host-specific SEO, verification, or GitHub URLs.
     assert "google-site-verification" not in index_html
@@ -487,11 +552,19 @@ def test_web_bundle_opt_in_github_footer_link(tmp_path: Path) -> None:
     )
     assert footer_match is not None
     footer_html = footer_match.group(1)
-    assert '<span data-i18n="footer_note">' in footer_html
+    footer_line_match = re.search(
+        r'<p\s+class="footer-line">(.*?)</p>',
+        footer_html,
+        flags=re.DOTALL,
+    )
+    assert footer_line_match is not None
+    footer_line_html = footer_line_match.group(1)
+    assert '<span data-i18n="footer_note">' in footer_line_html
     assert (
         '<a class="footer-link" href="https://github.example.invalid/owner/epubslim" '
         'target="_blank" rel="noopener noreferrer">GitHub</a>'
-    ) in footer_html
+    ) in footer_line_html
+    assert 'class="footer-runtime-note" data-i18n="footer_runtime_note"' in footer_html
 
     # Source repo index.html must remain completely untouched and free of the injected URL.
     repo_index_html = (REPO_ROOT / "index.html").read_text(encoding="utf-8")

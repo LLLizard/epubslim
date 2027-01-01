@@ -1393,6 +1393,12 @@ summary:focus-visible,
   gap: 0.35rem;
 }
 
+.footer .footer-runtime-note {
+  margin-top: 0.35rem;
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
 .footer-sep {
   color: var(--border-strong);
   user-select: none;
